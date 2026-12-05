@@ -87,14 +87,14 @@ Since these tokens expire every few hours, drop a fresh one into `.token`
    same oLPN, same target (header or one detail), same `InstructionType` —
    sits together under a full-width label row (colored Pick / Pack badge,
    oLPN, target, count).
-6. **VAS** (read-only): `POST /pickpack/api/fw-aux-svcs/assignedService/search`
+6. **VAS**: `POST /pickpack/api/fw-aux-svcs/assignedService/search`
    with `ServiceRequestorId IN (...)` over **every** requestor ID on the
    active oLPNs (from `OlpnAndDetailsServiceRequestorIds`, now requested in
-   step 2's template). Each assigned service is shown below the table as a
-   card — service, status, target, order line — with its
+   step 2's template). Each assigned service is shown in its header/line section
+   as a Process Need — service, status — with its
    `AssignedServiceStep[]` and each step's
-   `AssignedServiceStepInstruction[]` text. Step instructions can be
-   edited, added and deleted while the step is Created — see "Editing VAS
+   `AssignedServiceStepInstruction[]` text. Process Needs, steps and step instructions can be
+   added, edited and deleted (see "Editing VAS Process Needs and steps"); step instructions while the step is Created — see "Editing VAS
    step instructions" below.
 
 Unmatched records (an oLPN that couldn't be found, an oLPN detail with a
@@ -136,26 +136,51 @@ never resolved) are surfaced in the UI rather than silently dropped.
   services (`StandardSteps`); the comparison runs in the browser, so the
   icon stays correct after VAS edits. If the definition can't be loaded,
   there's simply no icon (the attempt is in the diagnostics panel).
-- **"VAS Execution ↗" link** on each VAS card opens that oLPN in VAS
+- **"VAS Execution ↗" link** on each oLPN card opens that oLPN in VAS
   Execution (with `&diff=Y` when a step differs). Base URL from the
   `VAS_EXECUTION_URL` env var (default `https://vasexecution.vercel.app`;
   `off` hides the links).
-- Both stay visible in Simple View. Pick/Pack instructions get neither —
+- Both stay visible in the Simple view. Pick/Pack instructions get neither —
   VAS Execution doesn't show them.
 
-## Simple View
+## Layout (v2.0) and Simple / Detailed view
 
-A **Simple View** checkbox at the right end of the "Add instruction" row
-strips the results down for quick reading: the instruction table shows
-only **Seq, Type and Instruction** (group rows keep the oLPN / target
-label), and each VAS card shows only the service, its target, and each
-step's numbered instructions. Hidden: counts, Add buttons, edit / delete /
-reorder controls, type badges, statuses, quantities, the unmatched panel
-and diagnostics. Uncheck it to edit.
+Results are grouped **by oLPN**: one card per active oLPN (status, order,
+"VAS Execution ↗", **+ Instruction** and **+ Process Need**), then a section
+for the oLPN header and each line (item, quantity, order line). Each section
+shows its **Pick** and **Pack** instructions as numbered lists and its VAS
+**Process Needs** as a step timeline (each step's instructions under it).
+Edit, delete and up/down tools appear when you hover a row; successes show
+as a toast, errors and warnings as a banner. After every write the search is
+re-run, so the page always shows MAWM's real state.
 
-It's purely a CSS class (`simple-view`) on `#results`, so toggling never
-re-fetches. Defaults to off and is remembered per browser in
-`localStorage` (`findinstructions.simpleView`).
+The **Simple / Detailed** switch in the header replaces the old Simple View
+checkbox. **Simple** is read-only and quiet: no edit tools or Add buttons,
+no IDs / task / requestor details, no step quantities, no empty header or
+line sections, no unmatched panel or diagnostics. It's a CSS class
+(`simple`) on `<body>`, so switching never re-fetches; remembered per
+browser in `localStorage` (`findinstructions.simpleView`, same key as before).
+
+Static UI: `public/index.html`, `public/styles.css` (Manhattan 2026 colors,
+Sora / Karla; no Bootstrap), `public/script.js`.
+
+## Editing VAS Process Needs and steps (v2.0)
+
+Lets a few demo oLPNs be reused for any Process Need instead of building new
+orders. All calls go to `/pickpack/api/fw-aux-svcs/assignedService`.
+
+| UI | Action | What it does |
+|---|---|---|
+| **+ Process Need** (oLPN card) | `vas_service_catalog`, `vas_add_service` | Dropdown of the environment's VAS Process Needs that have steps (`providedService/search`, no free text — WM Mobile silently skips a Process Need with no master). Pick the header or a line; a preview shows the steps and instructions that will be copied. Creates the service via `/save` with no PK (`Source: HOST`, requestor type `Olpn`/`OlpnDetail`, UOM `oLPN`/`ITEM`, quantity 1 for the header or the line's `InitialQuantity`), status Created. A type already on that header/line is rejected. |
+| ⇄ **Replace** (Process Need) | `vas_replace_service` | Changing `ProvidedServiceId` in place is silently ignored by MAWM, so this adds the new type at the same sequence, then deletes the old one (a failed delete is reported as a warning). |
+| 🗑 (Process Need) | `vas_delete_service` | `DELETE assignedService/{PK}`; works at any status (Created, In Progress, Complete) — deleting and re-adding resets a service started in WM. Confirmation modal. |
+| **+ Add step** | `vas_add_step` | A master step of that Process Need not on it yet (with its instructions), or **Custom step…** (description ≤ 50, optional first instruction); position 1…n+1. Service must be Created. |
+| ✎ / ▲▼ / 🗑 (step) | `vas_update_step`, `vas_resequence_steps`, `vas_delete_step` | Partial saves `{PK, StepDescription}`, `{PK, Sequence}`, `{ApplyAction: "DELETE", PK}`. The only step can't be deleted; steps are renumbered after a delete. |
+
+Proven in WM Mobile (Outbound VAS, SS-DEMO 2026-12-05): services and steps
+added this way execute, and WM shows the oLPN's own step and instruction text.
+To put a demo oLPN back, use
+`mawm_api_library/datasets/olpn_instruction_baseline/vas_snapshot.mjs restore <OlpnId>`.
 
 ## Assigned instructions vs. VAS
 

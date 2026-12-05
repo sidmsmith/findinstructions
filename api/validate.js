@@ -41,7 +41,7 @@ const VAS_EXECUTION_URL = (() => {
   const v = (process.env.VAS_EXECUTION_URL || 'https://vasexecution.vercel.app').trim();
   return /^off$/i.test(v) || !/^https?:\/\//i.test(v) ? null : v.replace(/\/+$/, '');
 })();
-const APP_VERSION = '1.16.1';
+const APP_VERSION = '2.0.0';
 
 async function forwardUsageEvent(payload) {
   if (!USAGE_INGEST_URL) {
@@ -369,7 +369,7 @@ async function findInstructions({ org, mode, value }, token) {
         Status: null,
         OlpnAndDetailsServiceRequestorIds: null,
         AssignedInstruction: null,
-        OlpnDetail: { OlpnDetailId: null, ItemId: null, AssignedInstruction: null }
+        OlpnDetail: { OlpnDetailId: null, ItemId: null, InitialQuantity: null, AssignedInstruction: null }
       },
       Size: 50
     });
@@ -401,11 +401,29 @@ async function findInstructions({ org, mode, value }, token) {
       // OlpnDetail order — see readOlpnWithRequestors) — used for VAS.
       const ids = String(row.OlpnAndDetailsServiceRequestorIds || '').split(',').map((x) => x.trim()).filter(Boolean);
       const details = asArray(row.OlpnDetail);
+      const active = activeOlpns.find((o) => o.olpnId === olpnId);
       if (ids.length === details.length + 1) {
         allRequestors.set(ids[0], { type: 'Olpn', olpnId, olpnDetailId: null, itemId: null });
         details.forEach((d, i) => {
           allRequestors.set(ids[i + 1], { type: 'OlpnDetail', olpnId, olpnDetailId: d.OlpnDetailId, itemId: d.ItemId });
         });
+        // Targets for the UI (header + each detail), so it can lay the oLPN
+        // out and offer "Add Process Need" on any of them.
+        if (active) {
+          active.targets = [{ type: 'Olpn', requestorId: ids[0], olpnDetailId: null, itemId: null, quantity: 1 }]
+            .concat(details.map((d, i) => ({
+              type: 'OlpnDetail',
+              requestorId: ids[i + 1],
+              olpnDetailId: d.OlpnDetailId != null ? String(d.OlpnDetailId) : null,
+              itemId: d.ItemId || null,
+              quantity: d.InitialQuantity != null ? Number(d.InitialQuantity) : null
+            })));
+        }
+      } else if (active) {
+        active.targets = details.map((d) => ({
+          type: 'OlpnDetail', requestorId: null, olpnDetailId: d.OlpnDetailId != null ? String(d.OlpnDetailId) : null,
+          itemId: d.ItemId || null, quantity: d.InitialQuantity != null ? Number(d.InitialQuantity) : null
+        }));
       }
       for (const inst of asArray(row.AssignedInstruction)) {
         if (!inst || !inst.InstructionRequestorId) continue;
@@ -599,6 +617,11 @@ async function findInstructions({ org, mode, value }, token) {
       }
     }
     for (const v of vasServices) v.StandardSteps = defs.get(v.ProvidedServiceId) || null;
+  }
+
+  // Order per oLPN (when all its task details agree), for the oLPN cards.
+  for (const o of activeOlpns) {
+    o.orderId = sharedValue(taskDetails.filter((td) => td.OlpnId === o.olpnId), 'OrderId');
   }
 
   // 6. Unmatched diagnostics.
@@ -1372,6 +1395,310 @@ async function vasResequenceInstructions({ org, servicePk, stepPk, pks }, token)
 }
 
 // ---------------------------------------------------------------------------
+// VAS Process Needs (assigned services) and Steps
+// ---------------------------------------------------------------------------
+// Tested live on SS-DEMO 2026-12-05 (see mawm_api_library
+// patterns/business/pick-pack-instruction-lookup.md):
+// - A Process Need is created with assignedService/save (no PK); `Source` is
+//   required. WM Mobile (Outbound VAS) only executes a Process Need whose
+//   ProvidedServiceId exists as a master providedService, so this app only
+//   offers master Process Needs (the catalog below) — never free text.
+// - ProvidedServiceId can't be changed on a saved service (business key):
+//   "replace" = create the new one, then delete the old one.
+// - Steps: add / StepDescription / Sequence / ApplyAction DELETE through a
+//   partial save. WM Mobile executes ad-hoc steps (not in the master) fine.
+// - DELETE assignedService/{PK} works at any status, so an executed Process
+//   Need can be removed (and re-added) to reset a demo oLPN.
+
+// Master Process Needs usable on an oLPN: VAS types with at least one step.
+async function getVasServiceCatalog(orgUpper, token) {
+  const resp = await mawmPost(PROVIDED_SERVICE_SEARCH_PATH, token, orgUpper, { Query: 'ProvidedServiceId != null', Size: 500 });
+  if (!resp.httpOk || resp.parseError || resp.success === false) {
+    return { error: `Could not load the Process Need list ${describeMawmFailure(resp)}` };
+  }
+  const services = [];
+  for (const ps of dataRows(resp)) {
+    if (!ps || !ps.ProvidedServiceId || (ps.ServiceTypeId && ps.ServiceTypeId !== 'VAS')) continue;
+    const steps = asArray(ps.ProvidedServiceStep)
+      .filter((st) => st && st.ProvidedServiceStepId)
+      .map((st) => ({
+        id: String(st.ProvidedServiceStepId),
+        description: st.Description || String(st.ProvidedServiceStepId),
+        sequence: Number(st.StepSequence) || 0,
+        instructions: asArray(st.StepInstruction)
+          .filter((i) => i && i.StepInstructionId)
+          .map((i) => ({ id: String(i.StepInstructionId), text: i.InstructionText || '', sequence: Number(i.Sequence) || 0 }))
+          .sort((a, b) => a.sequence - b.sequence)
+      }))
+      .sort((a, b) => a.sequence - b.sequence);
+    if (steps.length === 0) continue;
+    services.push({ id: String(ps.ProvidedServiceId), description: ps.Description || String(ps.ProvidedServiceId), steps });
+  }
+  services.sort((a, b) => a.id.localeCompare(b.id, undefined, { sensitivity: 'base' }));
+  return { services };
+}
+
+// Re-reads a service and checks org/facility; optionally that it is Created.
+async function loadVasService(orgUpper, servicePk, token, { requireCreated } = {}) {
+  const facilityId = `${orgUpper}-DM1`;
+  const r = await getAssignedServiceByPk(orgUpper, servicePk, token);
+  if (r.error) return r;
+  const svc = r.svc;
+  if (svc.OrgId !== orgUpper || svc.FacilityId !== facilityId) {
+    return { error: `VAS service ${servicePk} belongs to ${svc.OrgId}/${svc.FacilityId}, not ${orgUpper}/${facilityId}.` };
+  }
+  const status = String(svc.StatusId);
+  if (requireCreated && status !== VAS_EDITABLE_STATUS) {
+    return {
+      error: `${svc.ProvidedServiceId} is ${ASSIGNED_SERVICE_STATUS[status] || status} — its steps can only be changed while it is Created. ` +
+        'Delete it and add it again to start over.'
+    };
+  }
+  return { svc };
+}
+
+// The oLPN's targets with quantities: header first, then one per detail.
+async function readOlpnTargetsForVas(orgUpper, olpnId, token) {
+  const resp = await mawmPost(OLPN_SEARCH_PATH, token, orgUpper, {
+    Query: `OlpnId ='${escapeQuoted(olpnId)}'`,
+    Template: { OlpnId: null, Status: null, OlpnAndDetailsServiceRequestorIds: null, OlpnDetail: { OlpnDetailId: null, ItemId: null, InitialQuantity: null } },
+    Size: 50
+  });
+  const rows = dataRows(resp).filter((r) => String(r.Status) !== OLPN_CANCELLED_STATUS);
+  if (rows.length !== 1) return { error: rows.length ? `oLPN ${olpnId} matched more than one active record.` : `oLPN ${olpnId} not found (or Cancelled).` };
+  const row = rows[0];
+  const ids = String(row.OlpnAndDetailsServiceRequestorIds || '').split(',').map((x) => x.trim()).filter(Boolean);
+  const details = asArray(row.OlpnDetail);
+  if (ids.length !== details.length + 1) return { error: `oLPN ${olpnId}: can't match its requestor IDs to its details.` };
+  const targets = [{ type: 'Olpn', requestorId: ids[0], olpnDetailId: null, itemId: null, quantity: 1, label: 'oLPN header' }]
+    .concat(details.map((d, i) => ({
+      type: 'OlpnDetail', requestorId: ids[i + 1], olpnDetailId: d.OlpnDetailId != null ? String(d.OlpnDetailId) : null,
+      itemId: d.ItemId || null, quantity: Number(d.InitialQuantity) || 1, label: `Detail ${d.OlpnDetailId} – Item ${d.ItemId || '?'}`
+    })));
+  return { row, targets };
+}
+
+async function servicesOnRequestor(orgUpper, requestorId, token) {
+  const resp = await mawmPost(ASSIGNED_SERVICE_SEARCH_PATH, token, orgUpper, { Query: `ServiceRequestorId IN (${requestorId})`, Size: 100 });
+  if (!resp.httpOk || resp.parseError || resp.success === false) return { error: `Could not read VAS services ${describeMawmFailure(resp)}` };
+  return { services: dataRows(resp) };
+}
+
+function stepBodyFromMaster(st, quantity) {
+  return {
+    AssignedServiceStepId: st.id,
+    StepDescription: st.description,
+    Sequence: st.sequence,
+    StatusId: VAS_EDITABLE_STATUS,
+    RequestedQuantity: quantity,
+    RemainingQuantity: quantity,
+    CompletedQuantity: 0,
+    AssignedServiceStepInstruction: st.instructions.map((i) => ({
+      AssignedServiceStepInstructionId: i.id, InstructionText: i.text, Sequence: i.sequence
+    }))
+  };
+}
+
+// Adds a master Process Need (with its master steps + instructions) to the
+// oLPN header or one detail. Sequence: after the target's existing ones.
+async function vasAddService({ org, olpnId, requestorId, providedServiceId, sequence: atSequence }, token) {
+  const orgUpper = org.toUpperCase();
+  const catalog = await getVasServiceCatalog(orgUpper, token);
+  if (catalog.error) return { success: false, error: catalog.error };
+  const def = catalog.services.find((s) => s.id === providedServiceId);
+  if (!def) return { success: false, error: `"${providedServiceId}" is not a Process Need with steps in ${orgUpper} — pick one from the list.` };
+
+  const o = await readOlpnTargetsForVas(orgUpper, olpnId, token);
+  if (o.error) return { success: false, error: o.error };
+  const target = o.targets.find((t) => String(t.requestorId) === String(requestorId));
+  if (!target) return { success: false, stale: true, error: `That header/detail is no longer on oLPN ${olpnId} — refresh and try again.` };
+
+  const existing = await servicesOnRequestor(orgUpper, target.requestorId, token);
+  if (existing.error) return { success: false, error: existing.error };
+  if (existing.services.some((s) => s.ProvidedServiceId === providedServiceId)) {
+    return { success: false, error: `${target.label} already has ${providedServiceId}.` };
+  }
+  const sequence = atSequence != null ? atSequence
+    : existing.services.reduce((m, s) => Math.max(m, Number(s.Sequence) || 0), 0) + 1;
+  const isHeader = target.type === 'Olpn';
+  const body = {
+    OrgId: orgUpper,
+    FacilityId: `${orgUpper}-DM1`,
+    ProvidedServiceId: def.id,
+    Description: def.description,
+    ServiceTypeId: 'VAS',
+    Source: 'HOST',
+    ServiceUomId: isHeader ? 'oLPN' : 'ITEM',
+    ServiceRequestorTypeId: target.type,
+    ServiceRequestorId: target.requestorId,
+    ServiceRequestorHeaderId: olpnId,
+    ...(isHeader ? {} : { ServiceRequestorDetailId: target.olpnDetailId }),
+    StatusId: VAS_EDITABLE_STATUS,
+    Sequence: sequence,
+    AssignedServiceStep: def.steps.map((st) => stepBodyFromMaster(st, target.quantity))
+  };
+  const resp = await mawmPost(ASSIGNED_SERVICE_SAVE_PATH, token, orgUpper, body);
+  if (!resp.httpOk || resp.parseError || resp.success === false) {
+    return { success: false, error: `Adding ${providedServiceId} failed ${describeMawmFailure(resp)}` };
+  }
+  const after = await servicesOnRequestor(orgUpper, target.requestorId, token);
+  const created = (after.services || []).find((s) => s.ProvidedServiceId === providedServiceId);
+  if (!created) return { success: false, stale: true, error: `MAWM accepted ${providedServiceId}, but it isn't on ${target.label} — refresh and check.` };
+  return { success: true, servicePk: String(created.PK), providedServiceId, target: target.label };
+}
+
+async function vasDeleteService({ org, servicePk }, token) {
+  const orgUpper = org.toUpperCase();
+  const ctx = await loadVasService(orgUpper, servicePk, token);
+  if (ctx.error) return { success: false, error: ctx.error };
+  const resp = await mawmRequest('DELETE', `${ASSIGNED_SERVICE_GET_PATH}/${encodeURIComponent(servicePk)}`, token, orgUpper);
+  if (!resp.httpOk || resp.parseError || resp.success === false) {
+    return { success: false, error: `Delete failed ${describeMawmFailure(resp)}` };
+  }
+  const check = await getAssignedServiceByPk(orgUpper, servicePk, token);
+  if (!check.error) return { success: false, stale: true, error: 'MAWM accepted the delete, but the Process Need is still there — refresh and check.' };
+  return { success: true, providedServiceId: ctx.svc.ProvidedServiceId, status: ASSIGNED_SERVICE_STATUS[String(ctx.svc.StatusId)] || String(ctx.svc.StatusId) };
+}
+
+// Replace = add the new Process Need on the same target at the same
+// sequence, then delete the old one (so a failure never leaves nothing).
+async function vasReplaceService({ org, olpnId, servicePk, providedServiceId }, token) {
+  const orgUpper = org.toUpperCase();
+  const ctx = await loadVasService(orgUpper, servicePk, token);
+  if (ctx.error) return { success: false, error: ctx.error };
+  if (ctx.svc.ProvidedServiceId === providedServiceId) return { success: false, error: `It is already ${providedServiceId}.` };
+  const added = await vasAddService({ org, olpnId, requestorId: String(ctx.svc.ServiceRequestorId), providedServiceId, sequence: ctx.svc.Sequence }, token);
+  if (!added.success) return added;
+  const del = await vasDeleteService({ org, servicePk }, token);
+  if (!del.success) {
+    return { success: true, warning: `${providedServiceId} was added, but removing ${ctx.svc.ProvidedServiceId} failed: ${del.error}`, servicePk: added.servicePk };
+  }
+  return { success: true, servicePk: added.servicePk, previous: ctx.svc.ProvidedServiceId, providedServiceId };
+}
+
+function sortedSteps(svc) {
+  return asArray(svc.AssignedServiceStep).slice().sort((a, b) => (Number(a.Sequence) || 0) - (Number(b.Sequence) || 0) || String(a.PK).localeCompare(String(b.PK)));
+}
+
+async function saveSteps(orgUpper, servicePk, steps, token) {
+  const resp = await mawmPost(ASSIGNED_SERVICE_SAVE_PATH, token, orgUpper, { PK: String(servicePk), AssignedServiceStep: steps });
+  if (!resp.httpOk || resp.parseError || resp.success === false) return { error: describeMawmFailure(resp) };
+  return {};
+}
+
+// Renumbers a service's steps 1..n in the given PK order (one save).
+async function renumberSteps(orgUpper, servicePk, pkOrder, svc, token) {
+  const byPk = new Map(asArray(svc.AssignedServiceStep).map((s) => [String(s.PK), s]));
+  const changes = pkOrder.map((pk, i) => ({ PK: pk, Sequence: i + 1 })).filter((c) => byPk.has(c.PK) && Number(byPk.get(c.PK).Sequence) !== c.Sequence);
+  if (changes.length === 0) return {};
+  return saveSteps(orgUpper, servicePk, changes, token);
+}
+
+async function vasAddStep({ org, servicePk, stepId, description, position, instructionText }, token) {
+  const orgUpper = org.toUpperCase();
+  const ctx = await loadVasService(orgUpper, servicePk, token, { requireCreated: true });
+  if (ctx.error) return { success: false, error: ctx.error };
+  const svc = ctx.svc;
+  const steps = sortedSteps(svc);
+  const n = steps.length;
+  const pos = position == null ? n + 1 : Number(position);
+  if (!Number.isInteger(pos) || pos < 1 || pos > n + 1) return { success: false, error: `Position must be between 1 and ${n + 1}.` };
+  const quantity = Number(steps[0] && steps[0].RequestedQuantity) || 1;
+
+  let body;
+  if (stepId) {
+    // A master step of this Process Need.
+    const def = await getVasServiceCatalog(orgUpper, token);
+    if (def.error) return { success: false, error: def.error };
+    const master = (def.services.find((s) => s.id === svc.ProvidedServiceId) || { steps: [] }).steps.find((s) => s.id === stepId);
+    if (!master) return { success: false, error: `"${stepId}" is not a step of ${svc.ProvidedServiceId}.` };
+    body = stepBodyFromMaster(master, quantity);
+  } else {
+    const desc = String(description || '').trim();
+    if (!desc) return { success: false, error: 'Step description is required.' };
+    const instr = String(instructionText || '').trim();
+    body = {
+      AssignedServiceStepId: desc.slice(0, 50),
+      StepDescription: desc,
+      StatusId: VAS_EDITABLE_STATUS,
+      RequestedQuantity: quantity,
+      RemainingQuantity: quantity,
+      CompletedQuantity: 0,
+      AssignedServiceStepInstruction: instr ? [{
+        AssignedServiceStepInstructionId: newVasInstructionId(svc, { AssignedServiceStepId: desc }), InstructionText: instr, Sequence: 1
+      }] : []
+    };
+  }
+  if (steps.some((s) => s.AssignedServiceStepId === body.AssignedServiceStepId)) {
+    return { success: false, error: `${svc.ProvidedServiceId} already has a step "${body.AssignedServiceStepId}".` };
+  }
+  body.Sequence = steps.reduce((m, s) => Math.max(m, Number(s.Sequence) || 0), 0) + 1;
+  const saved = await saveSteps(orgUpper, servicePk, [body], token);
+  if (saved.error) return { success: false, error: `Adding the step failed ${saved.error}` };
+
+  const r = await getAssignedServiceByPk(orgUpper, servicePk, token);
+  if (r.error) return { success: false, stale: true, error: `Saved, but re-reading failed: ${r.error}` };
+  const created = asArray(r.svc.AssignedServiceStep).find((s) => s.AssignedServiceStepId === body.AssignedServiceStepId);
+  if (!created) return { success: false, stale: true, error: 'MAWM accepted the step, but it is not on the Process Need — refresh and check.' };
+  const order = steps.map((s) => String(s.PK));
+  order.splice(pos - 1, 0, String(created.PK));
+  const rn = await renumberSteps(orgUpper, servicePk, order, r.svc, token);
+  if (rn.error) return { success: true, warning: `Step added at the end; moving it to position ${pos} failed ${rn.error}` };
+  return { success: true, stepDescription: created.StepDescription, position: pos };
+}
+
+async function vasUpdateStep({ org, servicePk, stepPk, description }, token) {
+  const orgUpper = org.toUpperCase();
+  const ctx = await loadVasService(orgUpper, servicePk, token, { requireCreated: true });
+  if (ctx.error) return { success: false, error: ctx.error };
+  const step = asArray(ctx.svc.AssignedServiceStep).find((s) => String(s.PK) === String(stepPk));
+  if (!step) return { success: false, stale: true, error: 'That step is no longer on the Process Need — refresh.' };
+  const desc = String(description || '').trim();
+  if (!desc) return { success: false, error: 'Step description is required.' };
+  const saved = await saveSteps(orgUpper, servicePk, [{ PK: String(stepPk), StepDescription: desc }], token);
+  if (saved.error) return { success: false, error: `Update failed ${saved.error}` };
+  const r = await getAssignedServiceByPk(orgUpper, servicePk, token);
+  const after = r.svc && asArray(r.svc.AssignedServiceStep).find((s) => String(s.PK) === String(stepPk));
+  if (!after || after.StepDescription !== desc) return { success: false, stale: true, error: 'MAWM accepted the update, but re-reading shows no change.' };
+  return { success: true, previous: step.StepDescription, stepDescription: desc };
+}
+
+async function vasDeleteStep({ org, servicePk, stepPk }, token) {
+  const orgUpper = org.toUpperCase();
+  const ctx = await loadVasService(orgUpper, servicePk, token, { requireCreated: true });
+  if (ctx.error) return { success: false, error: ctx.error };
+  const steps = sortedSteps(ctx.svc);
+  const step = steps.find((s) => String(s.PK) === String(stepPk));
+  if (!step) return { success: false, stale: true, error: 'That step is no longer on the Process Need — refresh.' };
+  if (steps.length === 1) return { success: false, error: `"${step.StepDescription}" is the only step — delete the whole Process Need instead.` };
+  const saved = await saveSteps(orgUpper, servicePk, [{ ApplyAction: 'DELETE', PK: String(stepPk) }], token);
+  if (saved.error) return { success: false, error: `Delete failed ${saved.error}` };
+  const r = await getAssignedServiceByPk(orgUpper, servicePk, token);
+  if (r.error) return { success: false, stale: true, error: `Deleted, but re-reading failed: ${r.error}` };
+  if (asArray(r.svc.AssignedServiceStep).some((s) => String(s.PK) === String(stepPk))) {
+    return { success: false, stale: true, error: 'MAWM accepted the delete, but the step is still there.' };
+  }
+  const rn = await renumberSteps(orgUpper, servicePk, sortedSteps(r.svc).map((s) => String(s.PK)), r.svc, token);
+  return { success: true, stepDescription: step.StepDescription, ...(rn.error ? { warning: `Deleted, but renumbering the other steps failed ${rn.error}` } : {}) };
+}
+
+async function vasResequenceSteps({ org, servicePk, pks }, token) {
+  const orgUpper = org.toUpperCase();
+  const ctx = await loadVasService(orgUpper, servicePk, token, { requireCreated: true });
+  if (ctx.error) return { success: false, error: ctx.error };
+  const current = asArray(ctx.svc.AssignedServiceStep).map((s) => String(s.PK));
+  if (pks.length !== current.length || new Set(pks).size !== pks.length || !pks.every((pk) => current.includes(pk))) {
+    return { success: false, stale: true, error: 'The steps changed since the page loaded — refresh and try again.' };
+  }
+  const rn = await renumberSteps(orgUpper, servicePk, pks, ctx.svc, token);
+  if (rn.error) return { success: false, stale: true, error: `Reorder failed ${rn.error}` };
+  const r = await getAssignedServiceByPk(orgUpper, servicePk, token);
+  const after = new Map(asArray(r.svc && r.svc.AssignedServiceStep).map((s) => [String(s.PK), Number(s.Sequence)]));
+  if (pks.some((pk, i) => after.get(pk) !== i + 1)) return { success: false, stale: true, error: 'MAWM accepted the reorder, but re-reading shows a different order — refresh.' };
+  return { success: true };
+}
+
+// ---------------------------------------------------------------------------
 // HTTP handler
 // ---------------------------------------------------------------------------
 
@@ -1612,6 +1939,76 @@ async function handler(req, res) {
       console.error(`[${action}] error:`, e);
       await forwardUsageEvent({ event_name: `vas_instruction_${verb}_failed`, org: String(org).toUpperCase(), error: e.message });
       return res.json({ success: false, error: e.message || 'VAS change failed', tokenInvalid: !!e.tokenInvalid });
+    }
+  }
+
+  if (action === 'vas_service_catalog') {
+    const org = req.body.org;
+    if (!org || !String(org).trim()) return res.status(400).json({ success: false, error: 'ORG required' });
+    try {
+      const r = await getVasServiceCatalog(String(org).toUpperCase(), token);
+      return res.json(r.error ? { success: false, error: r.error } : { success: true, services: r.services });
+    } catch (e) {
+      console.error('[vas_service_catalog] error:', e);
+      return res.json({ success: false, error: e.message || 'Lookup failed', tokenInvalid: !!e.tokenInvalid });
+    }
+  }
+
+  // Process Need + Step writes. All re-read MAWM and verify; the UI refreshes
+  // the search afterwards, so they return only a summary.
+  const VAS_LEVEL_ACTIONS = {
+    vas_add_service: vasAddService,
+    vas_delete_service: vasDeleteService,
+    vas_replace_service: vasReplaceService,
+    vas_add_step: vasAddStep,
+    vas_update_step: vasUpdateStep,
+    vas_delete_step: vasDeleteStep,
+    vas_resequence_steps: vasResequenceSteps
+  };
+  if (VAS_LEVEL_ACTIONS[action]) {
+    const b = req.body;
+    const org = b.org;
+    const isNumeric = (v) => /^-?\d+$/.test(String(v == null ? '' : v).trim());
+    if (!org || !String(org).trim()) return res.status(400).json({ success: false, error: 'ORG required' });
+    const needsService = action !== 'vas_add_service';
+    if (needsService && !isNumeric(b.servicePk)) return res.status(400).json({ success: false, error: 'A numeric servicePk is required' });
+    if ((action === 'vas_update_step' || action === 'vas_delete_step') && !isNumeric(b.stepPk)) {
+      return res.status(400).json({ success: false, error: 'A numeric stepPk is required' });
+    }
+    if (action === 'vas_add_service' && (!b.olpnId || !isNumeric(b.requestorId) || !b.providedServiceId)) {
+      return res.status(400).json({ success: false, error: 'olpnId, requestorId and providedServiceId are required' });
+    }
+    if (action === 'vas_replace_service' && (!b.olpnId || !b.providedServiceId)) {
+      return res.status(400).json({ success: false, error: 'olpnId and providedServiceId are required' });
+    }
+    if (action === 'vas_resequence_steps' && (!Array.isArray(b.pks) || b.pks.length < 2 || b.pks.length > 50 || !b.pks.every(isNumeric))) {
+      return res.status(400).json({ success: false, error: 'pks must be 2–50 numeric step PKs' });
+    }
+    const args = {
+      org,
+      olpnId: b.olpnId != null ? String(b.olpnId).trim() : undefined,
+      requestorId: b.requestorId != null ? String(b.requestorId).trim() : undefined,
+      providedServiceId: b.providedServiceId != null ? String(b.providedServiceId) : undefined,
+      servicePk: b.servicePk != null ? String(b.servicePk).trim() : undefined,
+      stepPk: b.stepPk != null ? String(b.stepPk).trim() : undefined,
+      stepId: b.stepId ? String(b.stepId) : null,
+      description: b.description != null ? String(b.description) : undefined,
+      instructionText: b.instructionText != null ? String(b.instructionText) : undefined,
+      position: b.position != null && b.position !== '' ? Number(b.position) : null,
+      pks: Array.isArray(b.pks) ? b.pks.map((x) => String(x).trim()) : undefined
+    };
+    try {
+      const result = await VAS_LEVEL_ACTIONS[action](args, token);
+      await forwardUsageEvent({
+        event_name: result.success ? action : `${action}_failed`,
+        org: String(org).toUpperCase(),
+        ...(result.success ? {} : { error: result.error })
+      });
+      return res.json(result);
+    } catch (e) {
+      console.error(`[${action}] error:`, e);
+      await forwardUsageEvent({ event_name: `${action}_failed`, org: String(org).toUpperCase(), error: e.message });
+      return res.json({ success: false, stale: true, error: e.message || 'VAS change failed', tokenInvalid: !!e.tokenInvalid });
     }
   }
 

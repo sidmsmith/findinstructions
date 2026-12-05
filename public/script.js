@@ -1,33 +1,51 @@
+// Find Instructions v2 — oLPN-centric layout: one card per oLPN, a section per
+// header / line, and in each the Pick and Pack instructions and the VAS
+// Process Needs (steps + step instructions). Simple view = read-only.
 let token = null;
 let currentOrg = null;
-
-const orgInput = document.getElementById('org');
-const authSection = document.getElementById('authSection');
-const authStatusEl = document.getElementById('authStatus');
-const mainUI = document.getElementById('mainUI');
-const valueInput = document.getElementById('valueInput');
-const searchBtn = document.getElementById('searchBtn');
-const statusEl = document.getElementById('status');
-const resultsEl = document.getElementById('results');
-const resultsBody = document.getElementById('resultsBody');
-const countsRow = document.querySelector('.counts-row');
-const unmatchedSection = document.getElementById('unmatchedSection');
-const unmatchedList = document.getElementById('unmatchedList');
-const rawOutput = document.getElementById('rawOutput');
-const addBar = document.getElementById('addBar');
 let lastSearchValue = null;
-let lastResult = null; // last search response; edits/deletes/reorders update it and re-render
+let lastResult = null; // last search response; edits update it (or refresh) and re-render
+
+const $ = (id) => document.getElementById(id);
+const orgInput = $('org');
+const authSection = $('authSection');
+const authStatusEl = $('authStatus');
+const mainUI = $('mainUI');
+const searchForm = $('searchForm');
+const valueInput = $('valueInput');
+const searchBtn = $('searchBtn');
+const statusEl = $('status');
+const resultsEl = $('results');
+const emptyState = $('emptyState');
+const olpnList = $('olpnList');
+
+// ---------------------------------------------------------------- basics
+function esc(s) {
+  if (s == null) return '';
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
 
 function showAuthStatus(message, type) {
   authStatusEl.textContent = message;
-  authStatusEl.className = `status ${type}`;
+  authStatusEl.className = `banner ${type}`;
   authStatusEl.style.display = 'block';
 }
 function hideAuthStatus() { authStatusEl.style.display = 'none'; }
 
+let toastTimer = null;
+function toast(message) {
+  const t = $('toast');
+  t.innerHTML = `<i class="fas fa-circle-check"></i>${esc(message)}`;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 4500);
+}
+
+// Success -> toast; info / warn / error -> banner above the results.
 function showStatus(message, type) {
+  if (type === 'success') { hideStatus(); toast(message); return; }
   statusEl.textContent = message;
-  statusEl.className = `status ${type}`;
+  statusEl.className = `banner ${type}`;
   statusEl.style.display = 'block';
 }
 function hideStatus() { statusEl.style.display = 'none'; }
@@ -35,18 +53,24 @@ function hideStatus() { statusEl.style.display = 'none'; }
 async function apiCall(action, data = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
-  return fetch('/api/validate', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ action, ...data })
-  }).then((r) => r.json());
+  return fetch('/api/validate', { method: 'POST', headers, body: JSON.stringify({ action, ...data }) }).then((r) => r.json());
 }
 
+function handleTokenInvalid() {
+  token = null;
+  mainUI.style.display = 'none';
+  searchForm.style.display = 'none';
+  $('viewSwitch').style.display = 'none';
+  authSection.style.display = 'block';
+  showAuthStatus('Saved token expired or was rejected — please re-authenticate.', 'error');
+}
+
+// ---------------------------------------------------------------- auth
 function parseUrlParams() {
   const params = new URLSearchParams(window.location.search);
   const urlOrg = params.get('Organization') || params.get('ORG') || params.get('org');
   // Order/Olpn (and their *Id forms) are kept for existing links; all of
-  // them now feed the same Order-first, then-oLPN search.
+  // them feed the same Order-first, then-oLPN search.
   const urlValue = params.get('Id') || params.get('Order') || params.get('OrderId') || params.get('Olpn') || params.get('OlpnId');
   if (urlValue && urlValue.trim()) window.urlValue = urlValue.trim();
   return urlOrg && urlOrg.trim() ? urlOrg.trim() : null;
@@ -56,22 +80,25 @@ function enterMainUI() {
   hideAuthStatus();
   authSection.style.display = 'none';
   mainUI.style.display = 'block';
-
+  searchForm.style.display = 'flex';
+  $('viewSwitch').style.display = 'inline-flex';
+  const chip = $('orgChip');
+  chip.textContent = currentOrg;
+  chip.style.display = 'inline-block';
   if (window.urlValue) {
     const value = window.urlValue;
     valueInput.value = value;
     window.urlValue = null;
-    setTimeout(() => runSearch(value), 300);
+    setTimeout(() => runSearch(value), 200);
+  } else {
+    valueInput.focus();
   }
 }
 
-// On load: check for a usable .token file before ever showing the ORG
-// prompt. If it exists and hasn't expired, auth passes silently.
+// On load: use a usable .token file silently before ever showing the ORG prompt.
 async function init() {
   apiCall('app_opened').catch(() => {});
-
   const urlOrg = parseUrlParams();
-
   const status = await apiCall('token_status');
   if (status.success) {
     token = status.token;
@@ -80,196 +107,301 @@ async function init() {
     enterMainUI();
     return;
   }
-
-  // No usable saved token — fall back to the ORG/password prompt, either
-  // auto-submitted from a URL param or left for the user to fill in.
   if (urlOrg) {
     orgInput.value = urlOrg;
     authenticate();
+  } else {
+    orgInput.focus();
   }
 }
 
 async function authenticate() {
   const org = orgInput.value.trim();
-  if (!org) {
-    showAuthStatus('ORG required', 'error');
-    return;
-  }
-
+  if (!org) { showAuthStatus('ORG required', 'error'); return; }
   showAuthStatus('Authenticating...', 'info');
-
   try {
     const res = await apiCall('auth', { org });
-    if (!res.success) {
-      showAuthStatus(res.error || 'Authentication failed', 'error');
-      mainUI.style.display = 'none';
-      return;
-    }
-
+    if (!res.success) { showAuthStatus(res.error || 'Authentication failed', 'error'); return; }
     token = res.token;
     currentOrg = org.toUpperCase();
     enterMainUI();
   } catch (error) {
     console.error('Authentication error:', error);
     showAuthStatus('Authentication failed', 'error');
-    mainUI.style.display = 'none';
   }
 }
 
-function escapeHtml(s) {
-  if (s == null) return '';
-  return String(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-function renderResults(res) {
-  resultsBody.innerHTML = '';
-  unmatchedList.innerHTML = '';
-  rawOutput.textContent = '';
-
-  const c = res.counts || {};
-  const matchedAs = res.mode === 'order' ? 'Order' : 'oLPN';
-  countsRow.innerHTML = [
-    `<span class="badge bg-info text-dark">Matched as: ${matchedAs}${res.fellBackToOlpn ? ' (no matching order)' : ''}</span>`,
-    `<span class="badge bg-secondary">Task details: ${c.taskDetails ?? 0}</span>`,
-    `<span class="badge bg-secondary">oLPNs checked: ${c.olpnsLooked ?? 0}</span>`,
-    `<span class="badge bg-secondary">Requestor IDs: ${c.requestorIds ?? 0}</span>`,
-    (c.olpnsExcludedCancelled ? `<span class="badge bg-warning text-dark">oLPNs excluded (Cancelled): ${c.olpnsExcludedCancelled}</span>` : ''),
-    `<span class="badge bg-primary">Instructions found: ${c.instructions ?? 0}</span>`,
-    (c.vasServices ? `<span class="badge bg-success">VAS services: ${c.vasServices}</span>` : '')
-  ].join('');
-
-  if (!res.instructions || res.instructions.length === 0) {
-    resultsBody.innerHTML = `<tr><td colspan="15" class="text-muted text-center py-3">No instructions found.</td></tr>`;
-  } else {
-    res.instructions.sort(compareInstructionRows);
-    const groups = new Map(); // groupKey -> ordered, de-duplicated PKs
-    for (const row of res.instructions) {
-      const key = groupKey(row);
-      if (!groups.has(key)) groups.set(key, []);
-      const pk = String(row.PK);
-      if (row.PK != null && !groups.get(key).includes(pk)) groups.get(key).push(pk);
+// ---------------------------------------------------------------- search
+async function runSearch(value, { quiet } = {}) {
+  lastSearchValue = value;
+  if (!value) { showStatus('Enter an Order ID or oLPN ID', 'error'); return; }
+  if (!quiet) {
+    hideStatus();
+    showStatus('Searching...', 'info');
+  }
+  searchBtn.disabled = true;
+  try {
+    const res = await apiCall('search', { org: currentOrg, mode: 'auto', value });
+    if (!res.success) {
+      if (res.tokenInvalid) handleTokenInvalid();
+      else showStatus(res.error || 'Search failed', 'error');
+      return;
     }
-
-    let prevKey = null;
-    for (const row of res.instructions) {
-      const key = groupKey(row);
-      if (key !== prevKey) resultsBody.appendChild(groupLabelRow(row, groups.get(key).length));
-      prevKey = key;
-      const tr = document.createElement('tr');
-      // Header-level instructions apply to the whole oLPN, not one line.
-      const headerLabel = '<span class="header-label">Header</span>';
-      tr.innerHTML = [
-        '', // Seq cell — filled by renderSequenceCell below
-        escapeHtml(row.InstructionType),
-        '', // Instruction cell — filled by renderInstructionCell below
-        escapeHtml(row.OrderId),
-        row.IsHeader ? headerLabel : escapeHtml(row.OrderLineId),
-        escapeHtml(row.ItemId),
-        escapeHtml(row.OlpnId),
-        escapeHtml(row.OlpnStatus),
-        row.IsHeader ? headerLabel : escapeHtml(row.OlpnDetailId),
-        escapeHtml(row.TaskId),
-        escapeHtml(row.TaskDetailId),
-        escapeHtml(row.TaskDetailStatus),
-        escapeHtml(row.InstructionRequestorTypeId),
-        escapeHtml(row.InstructionRequestorId),
-        escapeHtml(row.Process)
-      ].map((v) => `<td>${v == null || v === '' ? '&mdash;' : v}</td>`).join('');
-      renderSequenceCell(tr.children[0], row, groups.get(key));
-      const instructionCell = tr.children[2];
-      instructionCell.classList.add('instruction-cell');
-      instructionCell.dataset.pk = row.PK != null ? String(row.PK) : '';
-      renderInstructionCell(instructionCell, row.InstructionText);
-      resultsBody.appendChild(tr);
+    if (!quiet) hideStatus();
+    lastResult = res;
+    render();
+    const hasAnything = (res.counts?.instructions ?? 0) + (res.counts?.vasServices ?? 0) > 0;
+    if (!quiet && !(res.activeOlpns || []).length) {
+      showStatus(res.fellBackToOlpn ? `No order or active oLPN matches "${value}".` : `Order ${value} has no active oLPNs.`, 'warn');
+    } else if (!quiet && !hasAnything) {
+      showStatus('No Pick, Pack or VAS instructions yet — you can add them below.', 'info');
     }
+  } catch (error) {
+    console.error('Search error:', error);
+    showStatus(error.message || 'Search failed', 'error');
+  } finally {
+    searchBtn.disabled = false;
   }
-
-  const u = res.unmatched || {};
-  const items = [];
-  for (const olpnId of u.olpnsNotFound || []) {
-    items.push(`oLPN <strong>${escapeHtml(olpnId)}</strong> referenced by a task detail, but not found by oLPN search.`);
-  }
-  for (const o of u.olpnsExcludedCancelled || []) {
-    items.push(`oLPN <strong>${escapeHtml(o.olpnId)}</strong> is Cancelled (Status ${escapeHtml(o.status)}) — excluded from results (likely left over from an earlier wave/unwave).`);
-  }
-  for (const d of u.olpnDetailsNoInstruction || []) {
-    items.push(`oLPN <strong>${escapeHtml(d.olpnId)}</strong> / detail <strong>${escapeHtml(d.olpnDetailId)}</strong> has an assigned-instruction requestor but no matching runtime instruction row was returned.`);
-  }
-  for (const td of u.taskDetailsNoOlpnFound || []) {
-    items.push(`Task ${escapeHtml(td.TaskId)} / detail ${escapeHtml(td.TaskDetailId)} references oLPN <strong>${escapeHtml(td.OlpnId)}</strong>, which could not be found.`);
-  }
-  if (items.length > 0) {
-    unmatchedSection.style.display = 'block';
-    unmatchedList.innerHTML = items.map((i) => `<li>${i}</li>`).join('');
-  } else {
-    unmatchedSection.style.display = 'none';
-  }
-
-  rawOutput.textContent = JSON.stringify(res.raw || {}, null, 2);
-  renderVas(res.vasServices || []);
-  renderAddBar(res.activeOlpns || []);
-  resultsEl.style.display = 'block';
 }
 
-// Row order — keep in sync with compareInstructionRows in api/validate.js.
-// Per oLPN: header first, then details by number; Pick before Pack; then
-// Sequence. Each reorderable group is therefore contiguous.
+// Re-read after a write, keeping the page where it is.
+async function refresh() {
+  const y = window.scrollY;
+  await runSearch(lastSearchValue, { quiet: true });
+  window.scrollTo(0, y);
+}
+
+searchForm.addEventListener('submit', (e) => { e.preventDefault(); runSearch(valueInput.value.trim()); });
+orgInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') authenticate(); });
+
+// ---------------------------------------------------------------- render
 const INSTRUCTION_TYPE_ORDER = { Pick: 0, Pack: 1 };
 function compareInstructionRows(a, b) {
   if (a.OlpnId !== b.OlpnId) return String(a.OlpnId).localeCompare(String(b.OlpnId));
   if (a.IsHeader !== b.IsHeader) return a.IsHeader ? -1 : 1;
-  if (a.OlpnDetailId !== b.OlpnDetailId) {
-    return String(a.OlpnDetailId).localeCompare(String(b.OlpnDetailId), undefined, { numeric: true });
-  }
-  if (a.InstructionType !== b.InstructionType) {
-    const ta = INSTRUCTION_TYPE_ORDER[a.InstructionType] ?? 9;
-    const tb = INSTRUCTION_TYPE_ORDER[b.InstructionType] ?? 9;
-    return ta !== tb ? ta - tb : String(a.InstructionType).localeCompare(String(b.InstructionType));
-  }
+  if (a.OlpnDetailId !== b.OlpnDetailId) return String(a.OlpnDetailId).localeCompare(String(b.OlpnDetailId), undefined, { numeric: true });
+  if (a.InstructionType !== b.InstructionType) return (INSTRUCTION_TYPE_ORDER[a.InstructionType] ?? 9) - (INSTRUCTION_TYPE_ORDER[b.InstructionType] ?? 9);
   return (Number(a.Sequence) || 0) - (Number(b.Sequence) || 0);
 }
+// Sequence only matters within one oLPN + target + InstructionType.
+function groupKey(row) {
+  return [row.OlpnId, row.InstructionRequestorTypeId, row.InstructionRequestorId, row.InstructionType].join('|');
+}
+const OLPN_STATUS = { 1000: 'Created', 9000: 'Cancelled' };
+function olpnStatusPill(code) {
+  const label = OLPN_STATUS[code] || `Status ${code}`;
+  return `<span class="pill ${code === '1000' ? 'created' : ''}" title="oLPN status ${esc(code)}">${esc(label)}</span>`;
+}
+function vasStatusPill(statusId, status) {
+  const cls = statusId === '1000' ? 'created' : statusId === '2000' ? 'progress' : statusId === '5000' ? 'complete' : statusId === '9000' || statusId === '8000' ? 'bad' : '';
+  return `<span class="pill ${cls}">${esc(status || statusId || '')}</span>`;
+}
+function targetKey(isHeader, detailId) { return isHeader ? 'H' : `D:${detailId}`; }
 
-// Full-width label above each group: oLPN · target · type (count).
-function targetLabel(row) {
-  if (row.IsHeader) return 'oLPN header';
-  return `Detail ${escapeHtml(row.OlpnDetailId)}${row.ItemId ? ` – Item ${escapeHtml(row.ItemId)}` : ''}`;
+let insGroups = new Map(); // instruction PK -> PKs of its reorder group, in order
+
+function render() {
+  const res = lastResult;
+  if (!res) return;
+  emptyState.style.display = 'none';
+  const instructions = (res.instructions || []).slice().sort(compareInstructionRows);
+  const services = res.vasServices || [];
+
+  insGroups = new Map();
+  const groups = new Map();
+  for (const r of instructions) {
+    const k = groupKey(r);
+    if (!groups.has(k)) groups.set(k, []);
+    if (r.PK != null && !groups.get(k).includes(String(r.PK))) groups.get(k).push(String(r.PK));
+  }
+  for (const pks of groups.values()) for (const pk of pks) insGroups.set(pk, pks);
+
+  // oLPNs: the active ones (with their targets), plus any oLPN only seen in rows.
+  const olpns = (res.activeOlpns || []).map((o) => ({ ...o }));
+  for (const id of new Set([...instructions.map((r) => r.OlpnId), ...services.map((s) => s.OlpnId)].filter(Boolean))) {
+    if (!olpns.some((o) => o.olpnId === id)) olpns.push({ olpnId: id, status: null, targets: [] });
+  }
+
+  // Summary
+  const picks = instructions.filter((r) => r.InstructionType === 'Pick').length;
+  const packs = instructions.filter((r) => r.InstructionType === 'Pack').length;
+  const title = res.mode === 'order' ? `Order <span class="mono">${esc(res.value)}</span>` : `oLPN <span class="mono">${esc(res.value)}</span>`;
+  $('summary').innerHTML = `
+    <span class="title">${title}</span>
+    <span class="matched">${res.mode === 'order' ? 'Matched as order' : res.fellBackToOlpn ? 'No order — matched as oLPN' : 'Matched as oLPN'}</span>
+    <span class="stat"><b>${olpns.length}</b> oLPN${olpns.length === 1 ? '' : 's'}</span>
+    <span class="stat"><b>${picks}</b> Pick</span>
+    <span class="stat"><b>${packs}</b> Pack</span>
+    <span class="stat"><b>${services.length}</b> Process Need${services.length === 1 ? '' : 's'}</span>
+    ${res.counts?.olpnsExcludedCancelled ? `<span class="stat detail-only">${res.counts.olpnsExcludedCancelled} cancelled oLPN(s) hidden</span>` : ''}`;
+
+  olpnList.innerHTML = olpns.map((o) => olpnCardHtml(o, instructions, services)).join('') ||
+    '<div class="panel muted">No active oLPNs.</div>';
+
+  renderUnmatched(res);
+  $('rawOutput').textContent = JSON.stringify(res.raw || {}, null, 2);
+  resultsEl.style.display = 'block';
 }
 
-function typeBadge(type) {
-  const cls = type === 'Pick' ? 'type-pick' : type === 'Pack' ? 'type-pack' : 'type-vas';
-  // fa-hand (open palm) is centered like fa-box / fa-tools; fa-hand-holding's
-  // artwork sits at the bottom of its box and looked low next to them.
-  const icon = type === 'Pick' ? 'fa-hand' : type === 'Pack' ? 'fa-box' : 'fa-tools';
-  return `<span class="type-badge ${cls}"><i class="fas ${icon}"></i> ${escapeHtml(type)}</span>`;
+function olpnCardHtml(o, instructions, services) {
+  const rows = instructions.filter((r) => r.OlpnId === o.olpnId);
+  const svcs = services.filter((s) => s.OlpnId === o.olpnId);
+  // Targets: header + details from the oLPN; add any seen only in rows.
+  const targets = (o.targets && o.targets.length ? o.targets : []).map((t) => ({ ...t, key: targetKey(t.type === 'Olpn', t.olpnDetailId) }));
+  const ensure = (isHeader, detailId, itemId) => {
+    const key = targetKey(isHeader, detailId);
+    if (!targets.some((t) => t.key === key)) targets.push({ key, type: isHeader ? 'Olpn' : 'OlpnDetail', olpnDetailId: detailId, itemId, quantity: null, requestorId: null });
+  };
+  rows.forEach((r) => ensure(r.IsHeader, r.OlpnDetailId, r.ItemId));
+  svcs.forEach((s) => ensure(s.IsHeader, s.OlpnDetailId, s.ItemId));
+  targets.sort((a, b) => (a.type === 'Olpn' ? -1 : b.type === 'Olpn' ? 1 : String(a.olpnDetailId).localeCompare(String(b.olpnDetailId), undefined, { numeric: true })));
+
+  const vasLink = svcs.length ? vasExecutionLinkHtml(o.olpnId) : '';
+  const canAddVas = targets.some((t) => t.requestorId);
+  return `
+  <article class="olpn" data-olpn="${esc(o.olpnId)}">
+    <div class="olpn-head">
+      <div><div class="olpn-label">oLPN</div><div class="olpn-id">${esc(o.olpnId)}</div></div>
+      ${o.status ? olpnStatusPill(o.status) : ''}
+      ${o.orderId ? `<span class="olpn-meta">Order <b class="mono">${esc(o.orderId)}</b></span>` : ''}
+      <div class="olpn-actions">
+        ${vasLink}
+        <button type="button" class="btn small edit-only" data-act="add-ins"><i class="fas fa-plus"></i> Instruction</button>
+        ${canAddVas ? `<button type="button" class="btn small edit-only" data-act="add-svc"><i class="fas fa-plus"></i> Process Need</button>` : ''}
+      </div>
+    </div>
+    ${targets.map((t) => targetHtml(o, t, rows, svcs)).join('')}
+  </article>`;
 }
 
-function groupLabelRow(row, count) {
-  const tr = document.createElement('tr');
-  tr.className = 'group-label';
-  tr.innerHTML = `<td colspan="15">${typeBadge(row.InstructionType)}` +
-    `<span class="group-target">oLPN ${escapeHtml(row.OlpnId)} · ${targetLabel(row)}</span>` +
-    `<span class="group-count">${count} instruction${count === 1 ? '' : 's'}</span></td>`;
-  return tr;
+function targetHtml(o, t, rows, svcs) {
+  const isHeader = t.type === 'Olpn';
+  const mine = rows.filter((r) => (isHeader ? r.IsHeader : !r.IsHeader && String(r.OlpnDetailId) === String(t.olpnDetailId)));
+  const mySvcs = svcs.filter((s) => (isHeader ? s.IsHeader : !s.IsHeader && String(s.OlpnDetailId) === String(t.olpnDetailId)))
+    .sort((a, b) => (Number(a.Sequence) || 0) - (Number(b.Sequence) || 0));
+  const pick = mine.filter((r) => r.InstructionType === 'Pick');
+  const pack = mine.filter((r) => r.InstructionType === 'Pack');
+  const orderLine = (mine.find((r) => r.OrderLineId) || mySvcs.find((s) => s.OrderLineId) || {}).OrderLineId;
+  const name = isHeader ? 'oLPN header' : `Line ${esc(t.olpnDetailId)}`;
+  const sub = isHeader ? 'applies to the whole oLPN'
+    : [t.itemId ? `Item <b class="mono">${esc(t.itemId)}</b>` : '', t.quantity != null ? `Qty ${esc(t.quantity)}` : '', orderLine ? `Order line ${esc(orderLine)}` : ''].filter(Boolean).join(' · ');
+  const empty = !pick.length && !pack.length && !mySvcs.length;
+  return `
+    <section class="target${empty ? ' is-empty' : ''}" data-target="${esc(t.key)}" data-requestor="${esc(t.requestorId || '')}">
+      <div class="target-head"><span class="target-name">${name}</span><span class="target-sub">${sub}</span></div>
+      ${empty ? '<div class="target-empty">Nothing on this ' + (isHeader ? 'header' : 'line') + ' yet.</div>' : `
+      <div class="lanes">
+        ${pick.length ? laneHtml('Pick', pick) : ''}
+        ${pack.length ? laneHtml('Pack', pack) : ''}
+        ${mySvcs.map((s) => serviceHtml(s)).join('')}
+      </div>`}
+    </section>`;
 }
 
-// VAS services on the same oLPNs — read-only, shown below the Pick/Pack
-// table, one card per service with its steps and step instructions.
-// ---- "Differs from standard" marker (same icon + popover as VAS Execution) ----
-// A step differs when its instructions (id + text, in sequence order) don't
-// match the VAS type's standard definition. Computed here from
-// svc.StandardSteps, so it stays right after VAS edits. null StandardSteps
-// (definition unavailable) or no standard for the step => no marker.
+function laneHtml(type, rows) {
+  const icon = type === 'Pick' ? 'fa-hand' : 'fa-box';
+  return `
+    <div class="lane ${type.toLowerCase()}">
+      <div class="lane-head"><i class="fas ${icon}"></i> ${type}<span class="lane-count">${rows.length}</span></div>
+      <ol class="items">${rows.map(instructionItemHtml).join('')}</ol>
+    </div>`;
+}
+
+function instructionItemHtml(r) {
+  const pk = String(r.PK);
+  const grp = insGroups.get(pk) || [];
+  const i = grp.indexOf(pk);
+  const meta = [
+    r.InstructionId ? `<span>ID <b>${esc(r.InstructionId)}</b></span>` : '',
+    r.TaskId ? `<span>Task <b>${esc(r.TaskId)}</b>${r.TaskDetailId ? ` / ${esc(r.TaskDetailId)}` : ''}${r.TaskDetailStatus ? ` (${esc(r.TaskDetailStatus)})` : ''}</span>` : '',
+    `<span>Requestor <b>${esc(r.InstructionRequestorId)}</b></span>`,
+    r.Process ? `<span>Process <b>${esc(r.Process)}</b></span>` : '',
+    `<span>PK ${esc(pk)}</span>`
+  ].filter(Boolean).join('');
+  return `
+    <li class="item" data-pk="${esc(pk)}">
+      <span class="num">${esc(r.Sequence ?? '–')}</span>
+      <div class="item-body"><div class="item-text">${esc(r.InstructionText || '—')}</div><div class="item-meta">${meta}</div></div>
+      <div class="tools">
+        ${grp.length > 1 ? `<button type="button" class="icon-btn" data-act="ins-up" title="Move up"${i <= 0 ? ' disabled' : ''}><i class="fas fa-arrow-up"></i></button>
+        <button type="button" class="icon-btn" data-act="ins-down" title="Move down"${i === grp.length - 1 ? ' disabled' : ''}><i class="fas fa-arrow-down"></i></button>` : ''}
+        <button type="button" class="icon-btn" data-act="ins-edit" title="Edit text"><i class="fas fa-pen"></i></button>
+        <button type="button" class="icon-btn del" data-act="ins-del" title="Delete"><i class="fas fa-trash-can"></i></button>
+      </div>
+    </li>`;
+}
+
+function serviceHtml(svc) {
+  const steps = svc.Steps || [];
+  const editable = svc.Editable;
+  const label = svc.Description && svc.Description !== svc.ProvidedServiceId ? `${svc.ProvidedServiceId} <span class="muted">(${esc(svc.Description)})</span>` : esc(svc.ProvidedServiceId);
+  return `
+    <div class="svc" data-svc="${esc(svc.PK)}">
+      <div class="svc-head">
+        <span class="svc-kicker"><i class="fas fa-screwdriver-wrench"></i> VAS</span>
+        <span class="svc-name">${label}</span>
+        ${vasStatusPill(svc.StatusId, svc.Status)}
+        ${!editable ? `<span class="lock detail-only"><i class="fas fa-lock"></i> started in WM — delete it and add it again to reset</span>` : ''}
+        <div class="tools">
+          ${editable ? `<button type="button" class="icon-btn" data-act="svc-replace" title="Replace with another Process Need"><i class="fas fa-right-left"></i></button>` : ''}
+          <button type="button" class="icon-btn del" data-act="svc-del" title="Delete Process Need"><i class="fas fa-trash-can"></i></button>
+        </div>
+      </div>
+      <ol class="steps">${steps.map((st, i) => stepHtml(svc, st, i, steps.length)).join('')}</ol>
+      ${editable ? `<button type="button" class="add-link" data-act="add-step" style="margin-left:12px"><i class="fas fa-plus"></i> Add step</button>` : ''}
+    </div>`;
+}
+
+function stepHtml(svc, st, idx, n) {
+  const ins = st.Instructions || [];
+  const canEdit = st.Editable;
+  const svcEditable = svc.Editable;
+  return `
+    <li class="step${st.StatusId === '5000' ? ' done' : ''}" data-step="${esc(st.PK)}">
+      <div class="step-head">
+        <span class="step-title">${esc(st.StepDescription || st.AssignedServiceStepId || 'Step')}</span>${vasDiffIconHtml(svc, st)}
+        ${st.RequestedQuantity != null ? `<span class="step-qty">${esc(st.CompletedQuantity ?? 0)}/${esc(st.RequestedQuantity)} done</span>` : ''}
+        ${st.StatusId !== '1000' ? vasStatusPill(st.StatusId, st.Status) : ''}
+        ${svcEditable ? `<div class="tools">
+          ${n > 1 ? `<button type="button" class="icon-btn" data-act="step-up" title="Move step up"${idx === 0 ? ' disabled' : ''}><i class="fas fa-arrow-up"></i></button>
+          <button type="button" class="icon-btn" data-act="step-down" title="Move step down"${idx === n - 1 ? ' disabled' : ''}><i class="fas fa-arrow-down"></i></button>` : ''}
+          <button type="button" class="icon-btn" data-act="step-edit" title="Rename step"><i class="fas fa-pen"></i></button>
+          ${n > 1 ? `<button type="button" class="icon-btn del" data-act="step-del" title="Delete step"><i class="fas fa-trash-can"></i></button>` : ''}
+        </div>` : ''}
+      </div>
+      <ul class="items">${ins.map((i, k) => `
+        <li class="item" data-ins="${esc(i.PK)}">
+          <span class="bullet"></span>
+          <div class="item-body"><div class="item-text">${esc(i.InstructionText)}</div></div>
+          ${canEdit ? `<div class="tools">
+            ${ins.length > 1 ? `<button type="button" class="icon-btn" data-act="vins-up" title="Move up"${k === 0 ? ' disabled' : ''}><i class="fas fa-arrow-up"></i></button>
+            <button type="button" class="icon-btn" data-act="vins-down" title="Move down"${k === ins.length - 1 ? ' disabled' : ''}><i class="fas fa-arrow-down"></i></button>` : ''}
+            <button type="button" class="icon-btn" data-act="vins-edit" title="Edit text"><i class="fas fa-pen"></i></button>
+            <button type="button" class="icon-btn del" data-act="vins-del" title="Delete"><i class="fas fa-trash-can"></i></button>
+          </div>` : ''}
+        </li>`).join('') || '<li class="item muted vas-empty"><span class="bullet"></span>No instructions</li>'}
+      </ul>
+      ${canEdit ? `<button type="button" class="add-link" data-act="add-vins"><i class="fas fa-plus"></i> Add instruction</button>` : ''}
+    </li>`;
+}
+
+function renderUnmatched(res) {
+  const u = res.unmatched || {};
+  const items = [];
+  for (const id of u.olpnsNotFound || []) items.push(`oLPN <b>${esc(id)}</b> is referenced by a task detail but wasn't found.`);
+  for (const o of u.olpnsExcludedCancelled || []) items.push(`oLPN <b>${esc(o.olpnId)}</b> is Cancelled (Status ${esc(o.status)}) — hidden.`);
+  for (const td of u.taskDetailsNoOlpnFound || []) items.push(`Task ${esc(td.TaskId)} / ${esc(td.TaskDetailId)} references oLPN <b>${esc(td.OlpnId)}</b>, which couldn't be found.`);
+  $('unmatchedSection').style.display = items.length ? 'block' : 'none';
+  $('unmatchedList').innerHTML = items.map((i) => `<li>${i}</li>`).join('');
+}
+
+// ---------------------------------------------------------------- VAS diff marker + VAS Execution link
 function vasStepStandard(svc, st) {
   const std = svc.StandardSteps && svc.StandardSteps[st.AssignedServiceStepId];
   return Array.isArray(std) ? std.map((s) => ({ Id: s.id, Text: String(s.text || '').trim() })) : null;
 }
 function vasStepMine(st) {
-  return (st.Instructions || [])
-    .slice()
-    .sort((a, b) => (Number(a.Sequence) || 0) - (Number(b.Sequence) || 0))
+  return (st.Instructions || []).slice().sort((a, b) => (Number(a.Sequence) || 0) - (Number(b.Sequence) || 0))
     .map((i) => ({ Id: i.AssignedServiceStepInstructionId || null, Text: String(i.InstructionText || '').trim() }));
 }
 function vasStepDiffers(svc, st) {
@@ -280,23 +412,16 @@ function vasStepDiffers(svc, st) {
 }
 function vasDiffIconHtml(svc, st) {
   if (!vasStepDiffers(svc, st)) return '';
-  return `<button type="button" class="step-diff-btn" data-diff-svc="${escapeHtml(svc.PK)}" data-diff-step="${escapeHtml(st.PK)}"
+  return `<button type="button" class="step-diff-btn" data-diff-svc="${esc(svc.PK)}" data-diff-step="${esc(st.PK)}"
     title="This oLPN's instructions differ from the standard — click to compare" aria-label="Compare with standard instructions"><i class="fa-regular fa-note-sticky"></i></button>`;
 }
-
-function vasExecutionLinkHtml(svc) {
+function vasExecutionLinkHtml(olpnId) {
   const base = lastResult && lastResult.vasExecutionUrl;
-  if (!base || !svc.OlpnId) return '';
-  // The link opens the whole oLPN, so add diff=Y if ANY of its steps differs.
-  const differs = (lastResult.vasServices || [])
-    .filter((v) => v.OlpnId === svc.OlpnId)
-    .some((v) => (v.Steps || []).some((st) => vasStepDiffers(v, st)));
-  const url = `${base}/?org=${encodeURIComponent(currentOrg)}&olpn=${encodeURIComponent(svc.OlpnId)}${differs ? '&diff=Y' : ''}`;
-  return `<a class="vas-exec-link" href="${escapeHtml(url)}" target="_blank" rel="noopener" title="Open this oLPN in VAS Execution">VAS Execution <i class="fas fa-arrow-up-right-from-square"></i></a>`;
+  if (!base) return '';
+  const differs = (lastResult.vasServices || []).filter((v) => v.OlpnId === olpnId).some((v) => (v.Steps || []).some((st) => vasStepDiffers(v, st)));
+  const url = `${base}/?org=${encodeURIComponent(currentOrg)}&olpn=${encodeURIComponent(olpnId)}${differs ? '&diff=Y' : ''}`;
+  return `<a class="btn small" href="${esc(url)}" target="_blank" rel="noopener" title="Open this oLPN in VAS Execution">VAS Execution <i class="fas fa-arrow-up-right-from-square"></i></a>`;
 }
-
-// Side-by-side Standard vs This oLPN, matched by instruction id: removed,
-// added, edited (same id, new text), moved (same id + text, new position).
 function vasDiffPopoverHtml(title, std, mine) {
   const mineById = new Map(mine.filter((m) => m.Id).map((m) => [m.Id, m]));
   const stdById = new Map(std.filter((s) => s.Id).map((s) => [s.Id, s]));
@@ -306,43 +431,35 @@ function vasDiffPopoverHtml(title, std, mine) {
   const tag = (cls, label) => `<span class="diff-tag ${cls}">${label}</span>`;
   const stdLines = std.map((s) => {
     const m = mineById.get(s.Id);
-    if (!m) return `<li class="diff-removed">${escapeHtml(s.Text)} ${tag('removed', 'removed')}</li>`;
-    if (m.Text !== s.Text) return `<li class="diff-edited">${escapeHtml(s.Text)}</li>`;
-    return `<li>${escapeHtml(s.Text)}</li>`;
+    if (!m) return `<li class="diff-removed">${esc(s.Text)} ${tag('removed', 'removed')}</li>`;
+    if (m.Text !== s.Text) return `<li class="diff-edited">${esc(s.Text)}</li>`;
+    return `<li>${esc(s.Text)}</li>`;
   }).join('');
   const mineLines = mine.map((m) => {
     const s = m.Id ? stdById.get(m.Id) : null;
-    if (!s) return `<li class="diff-added">${escapeHtml(m.Text)} ${tag('added', 'added')}</li>`;
-    if (s.Text !== m.Text) return `<li class="diff-edited">${escapeHtml(m.Text)} ${tag('edited', 'edited')}</li>`;
-    if (moved.has(m.Id)) return `<li class="diff-moved">${escapeHtml(m.Text)} ${tag('moved', 'moved')}</li>`;
-    return `<li>${escapeHtml(m.Text)}</li>`;
+    if (!s) return `<li class="diff-added">${esc(m.Text)} ${tag('added', 'added')}</li>`;
+    if (s.Text !== m.Text) return `<li class="diff-edited">${esc(m.Text)} ${tag('edited', 'edited')}</li>`;
+    if (moved.has(m.Id)) return `<li class="diff-moved">${esc(m.Text)} ${tag('moved', 'moved')}</li>`;
+    return `<li>${esc(m.Text)}</li>`;
   }).join('');
-  return `<div class="diff-pop-head"><strong>${escapeHtml(title)}</strong>
-      <button type="button" class="diff-pop-close" aria-label="Close">&times;</button></div>
+  return `<div class="diff-pop-head"><strong>${esc(title)}</strong><button type="button" class="diff-pop-close" aria-label="Close">&times;</button></div>
     <div class="diff-pop-cols">
-      <div><div class="diff-col-title">Standard</div><ol>${stdLines || '<li class="text-muted">(none)</li>'}</ol></div>
-      <div><div class="diff-col-title">This oLPN</div><ol>${mineLines || '<li class="text-muted">(none — all removed)</li>'}</ol></div>
+      <div><div class="diff-col-title">Standard</div><ol>${stdLines || '<li class="muted">(none)</li>'}</ol></div>
+      <div><div class="diff-col-title">This oLPN</div><ol>${mineLines || '<li class="muted">(none — all removed)</li>'}</ol></div>
     </div>`;
 }
-
-function closeDiffPopover() {
-  const pop = document.getElementById('diffPopover');
-  if (pop) pop.remove();
-}
-
+function closeDiffPopover() { const p = $('diffPopover'); if (p) p.remove(); }
 function openDiffPopover(btn) {
   closeDiffPopover();
-  const svc = (lastResult && lastResult.vasServices || []).find((v) => String(v.PK) === btn.dataset.diffSvc);
-  const st = svc && svc.Steps.find((s) => String(s.PK) === btn.dataset.diffStep);
-  const std = svc && st && vasStepStandard(svc, st);
+  const { svc, step } = findSvcStep(btn.dataset.diffSvc, btn.dataset.diffStep);
+  const std = svc && step && vasStepStandard(svc, step);
   if (!std) return;
   const pop = document.createElement('div');
   pop.id = 'diffPopover';
   pop.className = 'diff-popover';
   pop.setAttribute('role', 'dialog');
-  pop.innerHTML = vasDiffPopoverHtml(`${svc.ProvidedServiceId} · ${st.StepDescription || ''}`, std, vasStepMine(st));
+  pop.innerHTML = vasDiffPopoverHtml(`${svc.ProvidedServiceId} · ${step.StepDescription || ''}`, std, vasStepMine(step));
   document.body.appendChild(pop);
-  // Fixed at the icon's on-screen position: below it, or above if no room.
   const r = btn.getBoundingClientRect();
   const w = pop.offsetWidth, h = pop.offsetHeight;
   const vw = document.documentElement.clientWidth, vh = window.innerHeight;
@@ -352,461 +469,31 @@ function openDiffPopover(btn) {
   pop.style.top = `${top}px`;
   pop.querySelector('.diff-pop-close').addEventListener('click', closeDiffPopover);
 }
-
 document.addEventListener('click', (e) => {
   const btn = e.target.closest && e.target.closest('.step-diff-btn');
   if (btn) { e.preventDefault(); e.stopPropagation(); openDiffPopover(btn); return; }
   if (!e.target.closest || !e.target.closest('#diffPopover')) closeDiffPopover();
 }, true);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDiffPopover(); });
 window.addEventListener('scroll', closeDiffPopover, true);
 window.addEventListener('resize', closeDiffPopover);
 
-function renderVas(services) {
-  const section = document.getElementById('vasSection');
-  const list = document.getElementById('vasList');
-  if (!services || services.length === 0) {
-    section.style.display = 'none';
-    list.innerHTML = '';
-    return;
-  }
-  document.getElementById('vasCount').textContent = services.length;
-  list.innerHTML = services.map((svc) => {
-    const where = [
-      `oLPN ${escapeHtml(svc.OlpnId)}`,
-      targetLabel(svc),
-      svc.OrderId ? `Order ${escapeHtml(svc.OrderId)}${svc.OrderLineId ? ` / line ${escapeHtml(svc.OrderLineId)}` : ''}` : ''
-    ].filter(Boolean).join(' · ');
-    const steps = (svc.Steps || []).map((st) => {
-      const ctx = `data-svc="${escapeHtml(svc.PK)}" data-step="${escapeHtml(st.PK)}"`;
-      const n = (st.Instructions || []).length;
-      const items = (st.Instructions || []).map((i, idx) => `
-        <li ${ctx} data-ins="${escapeHtml(i.PK)}">
-          ${st.Editable && n > 1 ? `<span class="seq-arrows vas-arrows">` +
-            `<button type="button" class="seq-btn" data-vas-action="up" title="Move up"${idx === 0 ? ' disabled' : ''}><i class="fas fa-caret-up"></i></button>` +
-            `<button type="button" class="seq-btn" data-vas-action="down" title="Move down"${idx === n - 1 ? ' disabled' : ''}><i class="fas fa-caret-down"></i></button>` +
-            `</span>` : ''}
-          <span class="vas-ins-text">${escapeHtml(i.InstructionText)}</span>
-          ${st.Editable ? `
-            <button type="button" class="btn btn-link btn-sm p-0 ms-1 edit-instruction-btn" data-vas-action="edit" title="Edit VAS instruction text"><i class="fas fa-pencil-alt"></i></button><button type="button" class="btn btn-link btn-sm p-0 ms-2 delete-instruction-btn" data-vas-action="delete" title="Delete VAS instruction"><i class="fas fa-trash-alt"></i></button>` : ''}
-        </li>`).join('');
-      return `
-      <li class="vas-step">
-        <div><strong>${escapeHtml(st.StepDescription || 'Step')}</strong>${vasDiffIconHtml(svc, st)}
-          <span class="vas-status">${escapeHtml(st.Status || '')}</span>
-          ${st.RequestedQuantity != null ? `<span class="text-muted small">qty ${escapeHtml(st.CompletedQuantity ?? 0)}/${escapeHtml(st.RequestedQuantity)}</span>` : ''}
-          ${st.Editable ? '' : '<span class="text-muted small"><i class="fas fa-lock"></i> read-only (only Created steps can be edited)</span>'}
-        </div>
-        <ol class="vas-instructions">${items || '<li class="text-muted small vas-empty">No instructions</li>'}</ol>
-        ${st.Editable ? `<button type="button" class="btn btn-link btn-sm p-0 vas-add-btn" ${ctx} data-vas-action="add"><i class="fas fa-plus"></i> Add instruction</button>` : ''}
-      </li>`;
-    }).join('');
-    return `
-      <div class="vas-card">
-        <div class="vas-card-head">
-          ${typeBadge('VAS')}
-          <span class="vas-name">${escapeHtml(svc.Description || svc.ProvidedServiceId)}</span>
-          <span class="vas-status">${escapeHtml(svc.Status || '')}</span>
-          <span class="group-target">${where}</span>
-          ${vasExecutionLinkHtml(svc)}
-        </div>
-        <ol class="vas-steps">${steps}</ol>
-      </div>`;
-  }).join('');
-  section.style.display = 'block';
-}
-
-// ---- VAS step instructions: edit / add / delete ----
-// Writes go through the backend's vas_* actions, which re-read the service,
-// only touch Created services/steps, and verify the step's other
-// instructions are unchanged. On success the step list in lastResult is
-// replaced with the server's fresh copy and everything re-renders.
-let vasBusy = false;
-
-function applyVasSteps(servicePk, steps) {
+// ---------------------------------------------------------------- lookups
+function findSvcStep(servicePk, stepPk) {
   const svc = lastResult && (lastResult.vasServices || []).find((v) => String(v.PK) === String(servicePk));
-  if (svc && steps) svc.Steps = steps;
-  if (lastResult) renderResults(lastResult);
+  const step = svc && stepPk != null ? (svc.Steps || []).find((s) => String(s.PK) === String(stepPk)) : null;
+  return { svc, step };
 }
+function findRow(pk) { return lastResult && (lastResult.instructions || []).find((r) => String(r.PK) === String(pk)); }
+function olpnOf(el) { return el.closest('[data-olpn]').dataset.olpn; }
 
-function vasInstructionText(servicePk, stepPk, pk) {
-  const svc = lastResult && (lastResult.vasServices || []).find((v) => String(v.PK) === String(servicePk));
-  const step = svc && svc.Steps.find((s) => String(s.PK) === String(stepPk));
-  const ins = step && step.Instructions.find((i) => String(i.PK) === String(pk));
-  return ins ? ins.InstructionText : '';
-}
-
-// Inline text editor inside `host`; resolves with the trimmed text, or
-// null when cancelled. With `positionCount` (n existing instructions) it
-// also shows a Position dropdown 1..n+1 (default last) and resolves with
-// { text, position } instead.
-function inlineTextEditor(host, initial, placeholder, positionCount) {
-  return new Promise((resolve) => {
-    const n = positionCount;
-    const positions = n == null ? '' :
-      `<select class="form-select form-select-sm vas-position" title="Position" style="width: auto;">` +
-      Array.from({ length: n + 1 }, (_, k) => {
-        const i = k + 1;
-        const note = n === 0 ? '' : i === 1 ? ' (first)' : i === n + 1 ? ' (last)' : '';
-        return `<option value="${i}"${i === n + 1 ? ' selected' : ''}>${i}${note}</option>`;
-      }).join('') + `</select>`;
-    host.innerHTML = `
-      <div class="d-flex gap-1 align-items-center instruction-editor">
-        ${positions}
-        <input type="text" class="form-control form-control-sm" maxlength="500" placeholder="${placeholder || ''}" />
-        <button type="button" class="btn btn-success btn-sm save-btn" title="Save"><i class="fas fa-check"></i></button>
-        <button type="button" class="btn btn-outline-secondary btn-sm cancel-btn" title="Cancel"><i class="fas fa-times"></i></button>
-      </div>`;
-    const input = host.querySelector('input');
-    input.value = initial || '';
-    input.focus();
-    input.select();
-    const done = (v) => {
-      host.querySelectorAll('input, button, select').forEach((el) => { el.disabled = true; });
-      if (v !== null) host.querySelector('.save-btn').innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
-      resolve(v);
-    };
-    host.querySelector('.save-btn').addEventListener('click', () => {
-      const v = input.value.trim();
-      if (!v) { showStatus('Instruction text cannot be empty.', 'error'); return; }
-      done(n == null ? v : { text: v, position: Number(host.querySelector('.vas-position').value) });
-    });
-    host.querySelector('.cancel-btn').addEventListener('click', () => done(null));
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') host.querySelector('.save-btn').click();
-      else if (e.key === 'Escape') { e.stopPropagation(); done(null); }
-    });
-  });
-}
-
-// Inline "add VAS instruction" editor: Instruction (standard ones for this
-// step not already on it, or Custom text), Position 1..n+1 and text.
-// Resolves { instructionId|null, text, position } or null when cancelled.
-function vasAddEditor(host, n, choices) {
-  return new Promise((resolve) => {
-    const opts = ['<option value="">— Select an instruction —</option>']
-      .concat(choices.map((c) => `<option value="std:${escapeHtml(c.id).replace(/"/g, '&quot;')}">${escapeHtml(c.text || c.id)}</option>`))
-      .concat(['<option value="custom">Custom text…</option>']);
-    const positions = Array.from({ length: n + 1 }, (_, k) => {
-      const i = k + 1;
-      const note = n === 0 ? '' : i === 1 ? ' (first)' : i === n + 1 ? ' (last)' : '';
-      return `<option value="${i}"${i === n + 1 ? ' selected' : ''}>${i}${note}</option>`;
-    }).join('');
-    host.innerHTML = `
-      <div class="vas-add-editor">
-        <div class="d-flex gap-1 align-items-center mb-1">
-          <select class="form-select form-select-sm vas-choice">${opts.join('')}</select>
-          <select class="form-select form-select-sm vas-position" title="Position" style="width: auto;">${positions}</select>
-        </div>
-        <div class="d-flex gap-1 align-items-center instruction-editor">
-          <input type="text" class="form-control form-control-sm" maxlength="500" placeholder="Choose an instruction above, or Custom text" />
-          <button type="button" class="btn btn-success btn-sm save-btn" title="Save" disabled><i class="fas fa-check"></i></button>
-          <button type="button" class="btn btn-outline-secondary btn-sm cancel-btn" title="Cancel"><i class="fas fa-times"></i></button>
-        </div>
-      </div>`;
-    const choice = host.querySelector('.vas-choice');
-    const input = host.querySelector('input');
-    const saveBtn = host.querySelector('.save-btn');
-    const sync = () => { saveBtn.disabled = !choice.value || !input.value.trim(); };
-    choice.addEventListener('change', () => {
-      if (choice.value.startsWith('std:')) {
-        const c = choices.find((x) => x.id === choice.value.slice(4));
-        input.value = c ? c.text : '';
-      } else {
-        input.value = '';
-      }
-      sync();
-      if (choice.value) input.focus();
-    });
-    input.addEventListener('input', sync);
-    choice.focus();
-    const done = (v) => {
-      host.querySelectorAll('input, button, select').forEach((el) => { el.disabled = true; });
-      if (v !== null) saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
-      resolve(v);
-    };
-    saveBtn.addEventListener('click', () => {
-      if (saveBtn.disabled) return;
-      done({
-        instructionId: choice.value.startsWith('std:') ? choice.value.slice(4) : null,
-        text: input.value.trim(),
-        position: Number(host.querySelector('.vas-position').value)
-      });
-    });
-    host.querySelector('.cancel-btn').addEventListener('click', () => done(null));
-    host.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && e.target === input) saveBtn.click();
-      else if (e.key === 'Escape') { e.stopPropagation(); done(null); }
-    });
-  });
-}
-
-// Standard instructions per VAS type + step, loaded on first use.
-const vasCatalogCache = new Map();
-async function loadVasStepCatalog(providedServiceId, stepId) {
-  const key = `${providedServiceId}|${stepId}`;
-  if (vasCatalogCache.has(key)) return vasCatalogCache.get(key);
-  const res = await apiCall('vas_step_catalog', { org: currentOrg, providedServiceId, stepId });
-  if (res.success) vasCatalogCache.set(key, res);
+let vasCatalog = null; // master Process Needs (with steps + instructions), loaded once
+async function loadVasCatalog() {
+  if (vasCatalog) return { success: true, services: vasCatalog };
+  const res = await apiCall('vas_service_catalog', { org: currentOrg });
+  if (res.success) vasCatalog = res.services;
   return res;
 }
-
-async function runVasWrite(action, payload, successMessage) {
-  vasBusy = true;
-  try {
-    const res = await apiCall(action, { org: currentOrg, ...payload });
-    if (!res.success) {
-      if (res.tokenInvalid) { handleTokenInvalid(); return res; }
-      // Stale page or uncertain outcome: reload so the cards show MAWM's
-      // real state; otherwise just drop the editor and keep current data.
-      if (res.stale && lastSearchValue) await runSearch(lastSearchValue);
-      else if (lastResult) renderResults(lastResult);
-      showStatus(res.error || 'VAS change failed', 'error');
-      return res;
-    }
-    if (res.steps) applyVasSteps(payload.servicePk, res.steps);
-    showStatus(successMessage(res), 'success');
-    return res;
-  } catch (error) {
-    console.error('VAS write error:', error);
-    if (lastResult) renderResults(lastResult);
-    showStatus(error.message || 'VAS change failed', 'error');
-    return { success: false, error: error.message };
-  } finally {
-    vasBusy = false;
-  }
-}
-
-async function onVasAction(btn) {
-  if (vasBusy) return;
-  const action = btn.dataset.vasAction;
-  const host = btn.closest('[data-step]');
-  const servicePk = host.dataset.svc;
-  const stepPk = host.dataset.step;
-
-  if (action === 'up' || action === 'down') {
-    // Saves immediately, like the Pick/Pack arrows: one save renumbers the step.
-    const svc = (lastResult.vasServices || []).find((v) => String(v.PK) === servicePk);
-    const step = svc && svc.Steps.find((s) => String(s.PK) === stepPk);
-    if (!step) return;
-    const pks = step.Instructions.map((i) => String(i.PK));
-    const i = pks.indexOf(btn.closest('li[data-ins]').dataset.ins);
-    const j = i + (action === 'up' ? -1 : 1);
-    if (i < 0 || j < 0 || j >= pks.length) return;
-    [pks[i], pks[j]] = [pks[j], pks[i]];
-    document.querySelectorAll('#vasList [data-vas-action]').forEach((b) => { b.disabled = true; });
-    showStatus('Saving new order...', 'info');
-    await runVasWrite('vas_resequence_instructions', { servicePk, stepPk, pks },
-      (res) => `Reordered VAS instructions on step "${res.stepDescription || step.StepDescription}".`);
-  } else if (action === 'edit') {
-    const li = btn.closest('li[data-ins]');
-    const pk = li.dataset.ins;
-    const original = vasInstructionText(servicePk, stepPk, pk);
-    const text = await inlineTextEditor(li, original);
-    if (text === null || text === original) { if (lastResult) renderResults(lastResult); return; }
-    await runVasWrite('vas_update_instruction', { servicePk, stepPk, instructionPk: pk, instructionText: text },
-      (res) => `VAS instruction updated: "${res.previousText}" → "${res.instructionText}"`);
-  } else if (action === 'delete') {
-    const pk = btn.closest('li[data-ins]').dataset.ins;
-    openDeleteModal({
-      text: vasInstructionText(servicePk, stepPk, pk),
-      run: async () => {
-        const res = await apiCall('vas_delete_instruction', { org: currentOrg, servicePk, stepPk, instructionPk: pk });
-        if (res.success) {
-          applyVasSteps(servicePk, res.steps);
-          res.message = res.warning || `VAS instruction deleted: "${res.deletedText}"`;
-        }
-        return res;
-      }
-    });
-  } else if (action === 'add') {
-    const list = btn.parentElement.querySelector('.vas-instructions');
-    const empty = list.querySelector('.vas-empty');
-    if (empty) empty.remove();
-    const li = document.createElement('li');
-    list.appendChild(li);
-    btn.style.display = 'none';
-    const svc = (lastResult.vasServices || []).find((v) => String(v.PK) === servicePk);
-    const step = svc && svc.Steps.find((s) => String(s.PK) === stepPk);
-    li.innerHTML = '<span class="text-muted small"><i class="fas fa-spinner fa-spin"></i> Loading standard instructions…</span>';
-    vasBusy = true;
-    let catalog;
-    try {
-      catalog = await loadVasStepCatalog(svc.ProvidedServiceId, step.AssignedServiceStepId);
-    } finally {
-      vasBusy = false;
-    }
-    if (!catalog.success) {
-      if (catalog.tokenInvalid) { handleTokenInvalid(); return; }
-      showStatus(`${catalog.error || 'Could not load standard instructions'} — only custom text is available.`, 'warn');
-    }
-    // Offer only standard instructions not already on the step.
-    const onStep = new Set(step.Instructions.map((i) => i.AssignedServiceStepInstructionId));
-    const choices = (catalog.instructions || []).filter((c) => !onStep.has(c.id));
-    const entry = await vasAddEditor(li, step.Instructions.length, choices);
-    if (entry === null) { if (lastResult) renderResults(lastResult); return; }
-    const res = await runVasWrite('vas_create_instruction', { servicePk, stepPk, instructionText: entry.text, position: entry.position, instructionId: entry.instructionId },
-      (r) => `VAS instruction added at position ${r.position || entry.position}: "${r.instructionText}"`);
-    if (res && res.success && res.warning) showStatus(res.warning, 'warn');
-  }
-}
-
-document.getElementById('vasList').addEventListener('click', (e) => {
-  const btn = e.target.closest('[data-vas-action]');
-  if (btn) onVasAction(btn);
-});
-
-// Sequence only matters within one oLPN + target (header or one detail) +
-// InstructionType.
-function groupKey(row) {
-  return [row.OlpnId, row.InstructionRequestorTypeId, row.InstructionRequestorId, row.InstructionType].join('|');
-}
-
-// Seq number, plus up/down arrows when the group has more than one row.
-function renderSequenceCell(cell, row, groupPks) {
-  cell.classList.add('seq-cell');
-  const seq = row.Sequence == null || row.Sequence === '' ? '&mdash;' : escapeHtml(row.Sequence);
-  const pk = String(row.PK);
-  const i = groupPks ? groupPks.indexOf(pk) : -1;
-  if (!groupPks || groupPks.length < 2 || i < 0) {
-    cell.innerHTML = seq;
-    return;
-  }
-  cell.innerHTML =
-    `<span class="seq-num">${seq}</span>` +
-    `<span class="seq-arrows">` +
-    `<button type="button" class="seq-btn" data-dir="-1" title="Move up"${i === 0 ? ' disabled' : ''}><i class="fas fa-caret-up"></i></button>` +
-    `<button type="button" class="seq-btn" data-dir="1" title="Move down"${i === groupPks.length - 1 ? ' disabled' : ''}><i class="fas fa-caret-down"></i></button>` +
-    `</span>`;
-  cell.querySelectorAll('.seq-btn').forEach((btn) => {
-    btn.addEventListener('click', () => moveInstruction(row, groupPks, Number(btn.dataset.dir)));
-  });
-}
-
-let reorderBusy = false;
-
-// Saves immediately: swaps the row with its neighbour, and the backend
-// renumbers the whole group 1..n (only changed rows are written).
-async function moveInstruction(row, groupPks, dir) {
-  if (reorderBusy) return;
-  const pks = [...groupPks];
-  const i = pks.indexOf(String(row.PK));
-  const j = i + dir;
-  if (i < 0 || j < 0 || j >= pks.length) return;
-  [pks[i], pks[j]] = [pks[j], pks[i]];
-
-  reorderBusy = true;
-  document.querySelectorAll('.seq-btn').forEach((b) => { b.disabled = true; });
-  showStatus('Saving new order...', 'info');
-  try {
-    const res = await apiCall('resequence_instructions', { org: currentOrg, olpnId: row.OlpnId, pks });
-    if (!res.success) {
-      if (res.tokenInvalid) { handleTokenInvalid(); return; }
-      // A partial save or a stale page: reload so the table shows MAWM's
-      // real order, then report the problem.
-      if ((res.partial || res.stale) && lastSearchValue) await runSearch(lastSearchValue);
-      else if (lastResult) renderResults(lastResult);
-      showStatus(res.error || 'Reorder failed', 'error');
-      return;
-    }
-    const newSeq = new Map(res.sequences.map((x) => [String(x.pk), x.sequence]));
-    for (const r of lastResult.instructions) {
-      if (newSeq.has(String(r.PK))) r.Sequence = newSeq.get(String(r.PK));
-    }
-    renderResults(lastResult);
-    showStatus(`Reordered ${res.instructionType} instructions on oLPN ${row.OlpnId} / ${res.target}.`, 'success');
-  } catch (error) {
-    console.error('Reorder error:', error);
-    if (lastSearchValue) await runSearch(lastSearchValue);
-    showStatus(error.message || 'Reorder failed', 'error');
-  } finally {
-    reorderBusy = false;
-  }
-}
-
-// One "Add instruction" button per active oLPN in the results — including
-// oLPNs that have no instructions yet.
-function renderAddBar(olpns) {
-  addBar.innerHTML = '';
-  for (const o of olpns) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'btn btn-outline-primary btn-sm';
-    btn.innerHTML = `<i class="fas fa-plus"></i> Add instruction to oLPN ${escapeHtml(o.olpnId)}`;
-    btn.addEventListener('click', () => openCreateModal(o.olpnId));
-    addBar.appendChild(btn);
-  }
-}
-
-// ---- Create instruction modal ----
-const createModal = document.getElementById('createModal');
-const createOlpnIdEl = document.getElementById('createOlpnId');
-const createLoading = document.getElementById('createLoading');
-const createForm = document.getElementById('createForm');
-const createTarget = document.getElementById('createTarget');
-const createType = document.getElementById('createType');
-const createSeq = document.getElementById('createSeq');
-const createText = document.getElementById('createText');
-const createInstructionId = document.getElementById('createInstructionId');
-const createModalError = document.getElementById('createModalError');
-const createConfirmBtn = document.getElementById('createConfirmBtn');
-const createCancelBtn = document.getElementById('createCancelBtn');
-let createState = null; // { olpnId, targets, busy }
-
-function showCreateError(msg) {
-  createModalError.textContent = msg;
-  createModalError.style.display = 'block';
-}
-
-async function openCreateModal(olpnId) {
-  createState = { olpnId, targets: [], busy: false };
-  createOlpnIdEl.textContent = olpnId;
-  createModalError.style.display = 'none';
-  createLoading.style.display = 'block';
-  createForm.style.display = 'none';
-  createConfirmBtn.disabled = true;
-  createConfirmBtn.innerHTML = '<i class="fas fa-plus"></i> Create';
-  createCancelBtn.disabled = false;
-  createText.value = '';
-  createType.value = 'Pick';
-  createInstructionId.innerHTML = '';
-  createModal.style.display = 'flex';
-
-  try {
-    const [res, catalog] = await Promise.all([
-      apiCall('olpn_targets', { org: currentOrg, olpnId }),
-      loadInstructionCatalog()
-    ]);
-    if (!createState || createState.olpnId !== olpnId) return; // closed meanwhile
-    createLoading.style.display = 'none';
-    if (!res.success || !catalog.success) {
-      if (res.tokenInvalid || catalog.tokenInvalid) { closeCreateModal(true); handleTokenInvalid(); return; }
-      showCreateError((!res.success ? res.error : catalog.error) || 'Could not load oLPN details');
-      return;
-    }
-    createInstructionId.innerHTML =
-      '<option value="">— Select an instruction —</option>' +
-      catalog.instructions.map((ins) => `<option value="${escapeHtml(ins.id).replace(/"/g, '&quot;')}">${escapeHtml(ins.id)}</option>`).join('');
-    createInstructionId.value = '';
-    createState.targets = res.targets;
-    createTarget.innerHTML = res.targets.map((t, i) =>
-      `<option value="${i}">${escapeHtml(t.label)}${t.existingCount ? ` (${t.existingCount} existing)` : ''}</option>`
-    ).join('');
-    // Default to the first detail when there's exactly one — the common case.
-    const details = res.targets.filter((t) => t.type === 'OlpnDetail');
-    createTarget.value = details.length === 1 ? String(res.targets.indexOf(details[0])) : '0';
-    syncCreateSequence();
-    createForm.style.display = 'block';
-    syncCreateButton(); // stays disabled until an Instruction ID is chosen
-    createInstructionId.focus();
-  } catch (error) {
-    createLoading.style.display = 'none';
-    showCreateError(error.message || 'Could not load oLPN details');
-  }
-}
-
-// Master instruction list, loaded once per page (it rarely changes).
-let instructionCatalog = null;
+let instructionCatalog = null; // master Pick/Pack instructions
 async function loadInstructionCatalog() {
   if (instructionCatalog) return { success: true, instructions: instructionCatalog };
   const res = await apiCall('instruction_catalog', { org: currentOrg });
@@ -814,99 +501,528 @@ async function loadInstructionCatalog() {
   return res;
 }
 
-// Picking an Instruction ID fills in its default text; the user can still
-// edit the text afterwards.
+// ---------------------------------------------------------------- inline editors
+function positionOptions(n) {
+  return Array.from({ length: n + 1 }, (_, k) => {
+    const i = k + 1;
+    const note = n === 0 ? '' : i === 1 ? ' (first)' : i === n + 1 ? ' (last)' : '';
+    return `<option value="${i}"${i === n + 1 ? ' selected' : ''}>${i}${note}</option>`;
+  }).join('');
+}
+
+// Text editor in `host`; resolves the trimmed text or null (cancel).
+function inlineTextEditor(host, initial, placeholder) {
+  return new Promise((resolve) => {
+    host.innerHTML = `<div class="editor">
+      <input type="text" class="field" maxlength="500" placeholder="${esc(placeholder || '')}" />
+      <button type="button" class="ok-btn" title="Save"><i class="fas fa-check"></i></button>
+      <button type="button" class="x-btn" title="Cancel"><i class="fas fa-xmark"></i></button></div>`;
+    const input = host.querySelector('input');
+    input.value = initial || '';
+    input.focus();
+    input.select();
+    const done = (v) => {
+      host.querySelectorAll('input, button').forEach((el) => { el.disabled = true; });
+      if (v !== null) host.querySelector('.ok-btn').innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+      resolve(v);
+    };
+    host.querySelector('.ok-btn').addEventListener('click', () => {
+      const v = input.value.trim();
+      if (!v) { input.focus(); return; }
+      done(v);
+    });
+    host.querySelector('.x-btn').addEventListener('click', () => done(null));
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') host.querySelector('.ok-btn').click();
+      else if (e.key === 'Escape') { e.stopPropagation(); done(null); }
+    });
+  });
+}
+
+// "Add VAS instruction": standard instructions of the step not on it yet,
+// or Custom text; position 1..n+1. Resolves { instructionId|null, text, position } or null.
+function vasAddInstructionEditor(host, n, choices) {
+  return new Promise((resolve) => {
+    host.innerHTML = `<div class="editor-stack">
+      <div class="editor">
+        <select class="field choice"><option value="">— Choose an instruction —</option>
+          ${choices.map((c) => `<option value="std:${esc(c.id)}">${esc(c.text || c.id)}</option>`).join('')}
+          <option value="custom">Custom text…</option></select>
+        <select class="field pos" title="Position">${positionOptions(n)}</select>
+      </div>
+      <div class="editor">
+        <input type="text" class="field" maxlength="500" placeholder="Choose an instruction above, or Custom text" />
+        <button type="button" class="ok-btn" title="Save" disabled><i class="fas fa-check"></i></button>
+        <button type="button" class="x-btn" title="Cancel"><i class="fas fa-xmark"></i></button>
+      </div></div>`;
+    const choice = host.querySelector('.choice');
+    const input = host.querySelector('input');
+    const ok = host.querySelector('.ok-btn');
+    const sync = () => { ok.disabled = !choice.value || !input.value.trim(); };
+    choice.addEventListener('change', () => {
+      const c = choice.value.startsWith('std:') ? choices.find((x) => x.id === choice.value.slice(4)) : null;
+      input.value = c ? c.text : '';
+      sync();
+      if (choice.value) input.focus();
+    });
+    input.addEventListener('input', sync);
+    choice.focus();
+    const done = (v) => {
+      host.querySelectorAll('input, button, select').forEach((el) => { el.disabled = true; });
+      if (v !== null) ok.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+      resolve(v);
+    };
+    ok.addEventListener('click', () => {
+      if (ok.disabled) return;
+      done({ instructionId: choice.value.startsWith('std:') ? choice.value.slice(4) : null, text: input.value.trim(), position: Number(host.querySelector('.pos').value) });
+    });
+    host.querySelector('.x-btn').addEventListener('click', () => done(null));
+    host.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.target === input) ok.click();
+      else if (e.key === 'Escape') { e.stopPropagation(); done(null); }
+    });
+  });
+}
+
+// "Add step": a master step of this Process Need not on it yet, or a custom
+// step (description + optional first instruction); position 1..n+1.
+function addStepEditor(host, n, masterSteps) {
+  return new Promise((resolve) => {
+    host.innerHTML = `<div class="editor-stack" style="padding-left:12px">
+      <div class="editor">
+        <select class="field choice"><option value="">— Choose a step —</option>
+          ${masterSteps.map((s) => `<option value="std:${esc(s.id)}">${esc(s.description)} (${s.instructions.length} instruction${s.instructions.length === 1 ? '' : 's'})</option>`).join('')}
+          <option value="custom">Custom step…</option></select>
+        <select class="field pos" title="Position">${positionOptions(n)}</select>
+      </div>
+      <div class="editor custom" style="display:none">
+        <input type="text" class="field desc" maxlength="50" placeholder="Step description (max 50)" />
+        <input type="text" class="field ins" maxlength="500" placeholder="First instruction (optional)" />
+      </div>
+      <div class="editor">
+        <button type="button" class="btn small primary ok" disabled><i class="fas fa-check"></i> Add step</button>
+        <button type="button" class="btn small ghost x">Cancel</button>
+      </div></div>`;
+    const choice = host.querySelector('.choice');
+    const custom = host.querySelector('.custom');
+    const desc = host.querySelector('.desc');
+    const ok = host.querySelector('.ok');
+    const sync = () => { ok.disabled = !choice.value || (choice.value === 'custom' && !desc.value.trim()); };
+    choice.addEventListener('change', () => {
+      custom.style.display = choice.value === 'custom' ? 'flex' : 'none';
+      sync();
+      if (choice.value === 'custom') desc.focus();
+    });
+    desc.addEventListener('input', sync);
+    choice.focus();
+    const done = (v) => {
+      host.querySelectorAll('input, button, select').forEach((el) => { el.disabled = true; });
+      if (v !== null) ok.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Adding…';
+      resolve(v);
+    };
+    ok.addEventListener('click', () => {
+      if (ok.disabled) return;
+      done(choice.value === 'custom'
+        ? { stepId: null, description: desc.value.trim(), instructionText: host.querySelector('.ins').value.trim(), position: Number(host.querySelector('.pos').value) }
+        : { stepId: choice.value.slice(4), position: Number(host.querySelector('.pos').value) });
+    });
+    host.querySelector('.x').addEventListener('click', () => done(null));
+    host.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); done(null); } });
+  });
+}
+
+// ---------------------------------------------------------------- writes
+let busy = false;
+
+// Runs a write; on success re-reads the search (so every view is MAWM's real
+// state) and shows `msg(res)`. On failure shows the error (and re-reads when
+// the page may be stale).
+async function runWrite(action, payload, msg, { reload = true } = {}) {
+  busy = true;
+  try {
+    const res = await apiCall(action, { org: currentOrg, ...payload });
+    if (!res.success) {
+      if (res.tokenInvalid) { handleTokenInvalid(); return res; }
+      if (res.stale || res.partial) await refresh(); else render();
+      showStatus(res.error || 'Change failed', 'error');
+      return res;
+    }
+    if (reload) await refresh(); else render();
+    if (res.warning || res.renumberWarning) showStatus(res.warning || res.renumberWarning, 'warn');
+    else showStatus(msg(res), 'success');
+    return res;
+  } catch (error) {
+    console.error(`${action} error:`, error);
+    render();
+    showStatus(error.message || 'Change failed', 'error');
+    return { success: false };
+  } finally {
+    busy = false;
+  }
+}
+
+function lockButtons(scope) { (scope || olpnList).querySelectorAll('[data-act]').forEach((b) => { b.disabled = true; }); }
+
+olpnList.addEventListener('click', async (e) => {
+  const btn = e.target.closest('[data-act]');
+  if (!btn || busy || btn.disabled) return;
+  const act = btn.dataset.act;
+  const svcEl = btn.closest('[data-svc]');
+  const stepEl = btn.closest('[data-step]');
+  const servicePk = svcEl && svcEl.dataset.svc;
+  const stepPk = stepEl && stepEl.dataset.step;
+
+  // ---- oLPN level
+  if (act === 'add-ins') return openCreateModal(olpnOf(btn));
+  if (act === 'add-svc') return openServiceModal({ olpnId: olpnOf(btn) });
+
+  // ---- Pick / Pack instructions
+  if (act === 'ins-up' || act === 'ins-down') {
+    const pk = btn.closest('[data-pk]').dataset.pk;
+    const row = findRow(pk);
+    const pks = [...(insGroups.get(pk) || [])];
+    const i = pks.indexOf(pk);
+    const j = i + (act === 'ins-up' ? -1 : 1);
+    if (!row || i < 0 || j < 0 || j >= pks.length) return;
+    [pks[i], pks[j]] = [pks[j], pks[i]];
+    lockButtons();
+    return runWrite('resequence_instructions', { olpnId: row.OlpnId, pks }, (res) => `Reordered ${res.instructionType} instructions on ${res.target}.`);
+  }
+  if (act === 'ins-edit') {
+    const li = btn.closest('[data-pk]');
+    const row = findRow(li.dataset.pk);
+    const text = await inlineTextEditor(li.querySelector('.item-body'), row.InstructionText);
+    if (text === null || text === row.InstructionText) return render();
+    return runWrite('update_instruction', { pk: li.dataset.pk, instructionText: text }, (res) => `Updated: "${res.instructionText}"`);
+  }
+  if (act === 'ins-del') {
+    const pk = btn.closest('[data-pk]').dataset.pk;
+    const row = findRow(pk);
+    return openDeleteModal({
+      title: 'Delete instruction?', text: row.InstructionText,
+      run: () => apiCall('delete_instruction', { org: currentOrg, pk }),
+      done: (res) => `Deleted: "${res.deletedText}"`
+    });
+  }
+
+  // ---- Process Need
+  if (act === 'svc-del') {
+    const { svc } = findSvcStep(servicePk);
+    const started = svc.StatusId !== '1000';
+    return openDeleteModal({
+      title: 'Delete Process Need?',
+      lead: `Remove <b>${esc(svc.ProvidedServiceId)}</b> (${esc(svc.Status)}) and all of its steps and instructions from this ${svc.IsHeader ? 'oLPN header' : 'line'}?`,
+      text: (svc.Steps || []).map((s) => s.StepDescription).join(' → '),
+      note: started ? 'It has been started in WM. Deleting it and adding it again resets it for another run. This cannot be undone.' : 'This cannot be undone.',
+      run: () => apiCall('vas_delete_service', { org: currentOrg, servicePk }),
+      done: (res) => `Deleted Process Need ${res.providedServiceId}.`
+    });
+  }
+  if (act === 'svc-replace') {
+    const { svc } = findSvcStep(servicePk);
+    return openServiceModal({ olpnId: olpnOf(btn), replace: svc });
+  }
+
+  // ---- Steps
+  if (act === 'add-step') {
+    const { svc } = findSvcStep(servicePk);
+    const host = document.createElement('div');
+    btn.replaceWith(host);
+    host.innerHTML = '<div class="muted" style="padding:6px 12px"><i class="fas fa-spinner fa-spin"></i> Loading steps…</div>';
+    busy = true;
+    const cat = await loadVasCatalog().finally(() => { busy = false; });
+    if (!cat.success) { render(); return showStatus(cat.error || 'Could not load Process Needs', 'error'); }
+    const def = cat.services.find((s) => s.id === svc.ProvidedServiceId);
+    const onIt = new Set((svc.Steps || []).map((s) => s.AssignedServiceStepId));
+    const entry = await addStepEditor(host, (svc.Steps || []).length, def ? def.steps.filter((s) => !onIt.has(s.id)) : []);
+    if (!entry) return render();
+    return runWrite('vas_add_step', { servicePk, ...entry }, (res) => `Added step "${res.stepDescription}" at position ${res.position}.`);
+  }
+  if (act === 'step-up' || act === 'step-down') {
+    const { svc } = findSvcStep(servicePk);
+    const pks = (svc.Steps || []).map((s) => String(s.PK));
+    const i = pks.indexOf(stepPk);
+    const j = i + (act === 'step-up' ? -1 : 1);
+    if (i < 0 || j < 0 || j >= pks.length) return;
+    [pks[i], pks[j]] = [pks[j], pks[i]];
+    lockButtons();
+    return runWrite('vas_resequence_steps', { servicePk, pks }, () => `Reordered the steps of ${svc.ProvidedServiceId}.`);
+  }
+  if (act === 'step-edit') {
+    const { step } = findSvcStep(servicePk, stepPk);
+    const head = stepEl.querySelector('.step-head');
+    const text = await inlineTextEditor(head, step.StepDescription, 'Step description');
+    if (text === null || text === step.StepDescription) return render();
+    return runWrite('vas_update_step', { servicePk, stepPk, description: text }, (res) => `Renamed step to "${res.stepDescription}".`);
+  }
+  if (act === 'step-del') {
+    const { svc, step } = findSvcStep(servicePk, stepPk);
+    return openDeleteModal({
+      title: 'Delete step?',
+      lead: `Remove this step and its ${(step.Instructions || []).length} instruction(s) from <b>${esc(svc.ProvidedServiceId)}</b>?`,
+      text: step.StepDescription,
+      run: () => apiCall('vas_delete_step', { org: currentOrg, servicePk, stepPk }),
+      done: (res) => `Deleted step "${res.stepDescription}".`
+    });
+  }
+
+  // ---- VAS step instructions
+  if (act === 'vins-up' || act === 'vins-down') {
+    const { step } = findSvcStep(servicePk, stepPk);
+    const pks = step.Instructions.map((i) => String(i.PK));
+    const i = pks.indexOf(btn.closest('[data-ins]').dataset.ins);
+    const j = i + (act === 'vins-up' ? -1 : 1);
+    if (i < 0 || j < 0 || j >= pks.length) return;
+    [pks[i], pks[j]] = [pks[j], pks[i]];
+    lockButtons();
+    return runWrite('vas_resequence_instructions', { servicePk, stepPk, pks }, () => `Reordered the instructions of "${step.StepDescription}".`);
+  }
+  if (act === 'vins-edit') {
+    const li = btn.closest('[data-ins]');
+    const { step } = findSvcStep(servicePk, stepPk);
+    const ins = step.Instructions.find((i) => String(i.PK) === li.dataset.ins);
+    const text = await inlineTextEditor(li.querySelector('.item-body'), ins.InstructionText);
+    if (text === null || text === ins.InstructionText) return render();
+    return runWrite('vas_update_instruction', { servicePk, stepPk, instructionPk: li.dataset.ins, instructionText: text }, (res) => `Updated: "${res.instructionText}"`);
+  }
+  if (act === 'vins-del') {
+    const pk = btn.closest('[data-ins]').dataset.ins;
+    const { step } = findSvcStep(servicePk, stepPk);
+    const ins = step.Instructions.find((i) => String(i.PK) === pk);
+    return openDeleteModal({
+      title: 'Delete instruction?', text: ins.InstructionText,
+      run: () => apiCall('vas_delete_instruction', { org: currentOrg, servicePk, stepPk, instructionPk: pk }),
+      done: (res) => `Deleted: "${res.deletedText}"`
+    });
+  }
+  if (act === 'add-vins') {
+    const { svc, step } = findSvcStep(servicePk, stepPk);
+    const host = document.createElement('div');
+    btn.replaceWith(host);
+    host.innerHTML = '<div class="muted"><i class="fas fa-spinner fa-spin"></i> Loading standard instructions…</div>';
+    busy = true;
+    const cat = await apiCall('vas_step_catalog', { org: currentOrg, providedServiceId: svc.ProvidedServiceId, stepId: step.AssignedServiceStepId }).finally(() => { busy = false; });
+    if (!cat.success && cat.tokenInvalid) return handleTokenInvalid();
+    if (!cat.success) showStatus(`${cat.error || 'Could not load standard instructions'} — only custom text is available.`, 'warn');
+    const onStep = new Set(step.Instructions.map((i) => i.AssignedServiceStepInstructionId));
+    const entry = await vasAddInstructionEditor(host, step.Instructions.length, (cat.instructions || []).filter((c) => !onStep.has(c.id)));
+    if (!entry) return render();
+    return runWrite('vas_create_instruction', { servicePk, stepPk, instructionText: entry.text, position: entry.position, instructionId: entry.instructionId },
+      (res) => `Added at position ${res.position}: "${res.instructionText}"`);
+  }
+});
+
+// ---------------------------------------------------------------- Add / Replace Process Need modal
+const serviceModal = $('serviceModal');
+let serviceState = null; // { olpnId, replace, busy }
+
+async function openServiceModal({ olpnId, replace }) {
+  serviceState = { olpnId, replace: replace || null, busy: false };
+  $('serviceOlpnId').textContent = olpnId;
+  $('serviceModalTitle').innerHTML = replace
+    ? `<i class="fas fa-right-left"></i> Replace ${esc(replace.ProvidedServiceId)}`
+    : '<i class="fas fa-screwdriver-wrench"></i> Add Process Need';
+  $('serviceConfirmBtn').innerHTML = replace ? '<i class="fas fa-right-left"></i> Replace' : '<i class="fas fa-plus"></i> Add';
+  $('serviceConfirmBtn').disabled = true;
+  $('serviceCancelBtn').disabled = false;
+  $('serviceModalError').style.display = 'none';
+  $('serviceLoading').style.display = 'block';
+  $('serviceForm').style.display = 'none';
+  $('servicePreview').style.display = 'none';
+  serviceModal.style.display = 'flex';
+
+  const o = (lastResult.activeOlpns || []).find((x) => x.olpnId === olpnId) || { targets: [] };
+  const targets = (o.targets || []).filter((t) => t.requestorId)
+    .sort((a, b) => (a.type === 'Olpn' ? -1 : b.type === 'Olpn' ? 1 : String(a.olpnDetailId).localeCompare(String(b.olpnDetailId), undefined, { numeric: true })));
+  const tSel = $('serviceTarget');
+  tSel.innerHTML = targets.map((t) => `<option value="${esc(t.requestorId)}">${t.type === 'Olpn' ? 'oLPN header' : `Line ${esc(t.olpnDetailId)} – Item ${esc(t.itemId || '?')}${t.quantity != null ? ` (qty ${esc(t.quantity)})` : ''}`}</option>`).join('');
+  const details = targets.filter((t) => t.type === 'OlpnDetail');
+  if (details.length === 1) tSel.value = details[0].requestorId;
+  $('serviceTargetWrap').style.display = replace ? 'none' : 'block';
+
+  const cat = await loadVasCatalog();
+  if (!serviceState || serviceState.olpnId !== olpnId) return;
+  $('serviceLoading').style.display = 'none';
+  if (!cat.success) {
+    if (cat.tokenInvalid) { closeServiceModal(true); return handleTokenInvalid(); }
+    return showServiceError(cat.error || 'Could not load Process Needs');
+  }
+  syncServiceOptions();
+  $('serviceForm').style.display = 'block';
+  $('serviceType').focus();
+}
+
+// Process Needs not already on the chosen target.
+function syncServiceOptions() {
+  const requestorId = serviceState.replace ? String(serviceState.replace.ServiceRequestorId) : $('serviceTarget').value;
+  const onTarget = new Set((lastResult.vasServices || []).filter((s) => String(s.ServiceRequestorId) === requestorId).map((s) => s.ProvidedServiceId));
+  $('serviceType').innerHTML = '<option value="">— Choose a Process Need —</option>' +
+    vasCatalog.filter((s) => !onTarget.has(s.id)).map((s) =>
+      `<option value="${esc(s.id)}">${esc(s.id)}${s.description && s.description !== s.id ? ` — ${esc(s.description)}` : ''} (${s.steps.length} step${s.steps.length === 1 ? '' : 's'})</option>`).join('');
+  syncServicePreview();
+}
+
+function syncServicePreview() {
+  const def = vasCatalog && vasCatalog.find((s) => s.id === $('serviceType').value);
+  const p = $('servicePreview');
+  $('serviceConfirmBtn').disabled = !def || serviceState.busy;
+  if (!def) { p.style.display = 'none'; return; }
+  p.innerHTML = `<strong>${esc(def.id)}</strong> — what will be added:<ol>${def.steps.map((st) =>
+    `<li><b>${esc(st.description)}</b><ul>${st.instructions.map((i) => `<li>${esc(i.text)}</li>`).join('') || '<li><i>no instructions</i></li>'}</ul></li>`).join('')}</ol>`;
+  p.style.display = 'block';
+}
+
+function showServiceError(msg) { const el = $('serviceModalError'); el.textContent = msg; el.style.display = 'block'; }
+function closeServiceModal(force) {
+  if (!force && serviceState && serviceState.busy) return;
+  serviceModal.style.display = 'none';
+  serviceState = null;
+}
+
+async function confirmService() {
+  if (!serviceState || serviceState.busy) return;
+  const providedServiceId = $('serviceType').value;
+  if (!providedServiceId) return;
+  serviceState.busy = true;
+  $('serviceConfirmBtn').disabled = $('serviceCancelBtn').disabled = true;
+  $('serviceConfirmBtn').innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving…';
+  const { olpnId, replace } = serviceState;
+  const res = replace
+    ? await apiCall('vas_replace_service', { org: currentOrg, olpnId, servicePk: replace.PK, providedServiceId })
+    : await apiCall('vas_add_service', { org: currentOrg, olpnId, requestorId: $('serviceTarget').value, providedServiceId });
+  if (!res.success) {
+    if (res.tokenInvalid) { closeServiceModal(true); return handleTokenInvalid(); }
+    serviceState.busy = false;
+    $('serviceCancelBtn').disabled = false;
+    $('serviceConfirmBtn').innerHTML = replace ? '<i class="fas fa-right-left"></i> Replace' : '<i class="fas fa-plus"></i> Add';
+    syncServicePreview();
+    return showServiceError(res.error || 'Save failed');
+  }
+  closeServiceModal(true);
+  await refresh();
+  if (res.warning) showStatus(res.warning, 'warn');
+  else showStatus(replace ? `Replaced ${res.previous} with ${res.providedServiceId}.` : `Added ${res.providedServiceId} to ${res.target}.`, 'success');
+}
+
+$('serviceTarget').addEventListener('change', syncServiceOptions);
+$('serviceType').addEventListener('change', syncServicePreview);
+$('serviceConfirmBtn').addEventListener('click', confirmService);
+$('serviceCancelBtn').addEventListener('click', () => closeServiceModal());
+serviceModal.addEventListener('click', (e) => { if (e.target === serviceModal) closeServiceModal(); });
+
+// ---------------------------------------------------------------- Add Pick/Pack instruction modal
+const createModal = $('createModal');
+const createTarget = $('createTarget');
+const createType = $('createType');
+const createSeq = $('createSeq');
+const createText = $('createText');
+const createInstructionId = $('createInstructionId');
+const createModalError = $('createModalError');
+const createConfirmBtn = $('createConfirmBtn');
+const createCancelBtn = $('createCancelBtn');
+let createState = null; // { olpnId, targets, busy }
+
+function showCreateError(msg) { createModalError.textContent = msg; createModalError.style.display = 'block'; }
+
+async function openCreateModal(olpnId) {
+  createState = { olpnId, targets: [], busy: false };
+  $('createOlpnId').textContent = olpnId;
+  createModalError.style.display = 'none';
+  $('createLoading').style.display = 'block';
+  $('createForm').style.display = 'none';
+  createConfirmBtn.disabled = true;
+  createConfirmBtn.innerHTML = '<i class="fas fa-plus"></i> Add';
+  createCancelBtn.disabled = false;
+  createText.value = '';
+  createType.value = 'Pick';
+  createInstructionId.innerHTML = '';
+  createModal.style.display = 'flex';
+  try {
+    const [res, catalog] = await Promise.all([apiCall('olpn_targets', { org: currentOrg, olpnId }), loadInstructionCatalog()]);
+    if (!createState || createState.olpnId !== olpnId) return;
+    $('createLoading').style.display = 'none';
+    if (!res.success || !catalog.success) {
+      if (res.tokenInvalid || catalog.tokenInvalid) { closeCreateModal(true); handleTokenInvalid(); return; }
+      showCreateError((!res.success ? res.error : catalog.error) || 'Could not load oLPN details');
+      return;
+    }
+    createInstructionId.innerHTML = '<option value="">— Choose an instruction —</option>' +
+      catalog.instructions.map((ins) => `<option value="${esc(ins.id)}">${esc(ins.id)}</option>`).join('');
+    createState.targets = res.targets;
+    createTarget.innerHTML = res.targets.map((t, i) => `<option value="${i}">${esc(t.label)}${t.existingCount ? ` (${t.existingCount} existing)` : ''}</option>`).join('');
+    const details = res.targets.filter((t) => t.type === 'OlpnDetail');
+    createTarget.value = details.length === 1 ? String(res.targets.indexOf(details[0])) : '0';
+    syncCreateSequence();
+    $('createForm').style.display = 'block';
+    syncCreateButton();
+    createInstructionId.focus();
+  } catch (error) {
+    $('createLoading').style.display = 'none';
+    showCreateError(error.message || 'Could not load oLPN details');
+  }
+}
 function syncCreateText() {
   const ins = (instructionCatalog || []).find((i) => i.id === createInstructionId.value);
   createText.value = ins ? ins.text : '';
   syncCreateButton();
 }
-
-// Create is only enabled once a valid (listed) Instruction ID is selected.
 function syncCreateButton() {
   const valid = (instructionCatalog || []).some((i) => i.id === createInstructionId.value);
   createConfirmBtn.disabled = !valid || !!(createState && createState.busy);
 }
-
-// Sequences are numbered within target + type. With n existing, the new
-// instruction can go at position 1..n+1 (default: last); the ones at and
-// after that position move down by one.
+// Numbered within target + type; position 1..n+1 (default last).
 function syncCreateSequence() {
   const t = createState && createState.targets[Number(createTarget.value)];
   const n = (t && t.countByType && t.countByType[createType.value]) || 0;
-  const opts = [];
-  for (let i = 1; i <= n + 1; i++) {
-    const note = n === 0 ? '' : i === 1 ? ' (first)' : i === n + 1 ? ' (last)' : '';
-    opts.push(`<option value="${i}">${i}${note}</option>`);
-  }
-  createSeq.innerHTML = opts.join('');
-  createSeq.value = String(n + 1);
+  createSeq.innerHTML = positionOptions(n);
 }
-
 function closeCreateModal(force) {
-  if (!force && createState && createState.busy) return; // create in flight
+  if (!force && createState && createState.busy) return;
   createModal.style.display = 'none';
   createState = null;
 }
-
 async function confirmCreate() {
   if (!createState || createState.busy) return;
   const t = createState.targets[Number(createTarget.value)];
   const instructionId = createInstructionId.value;
   const text = createText.value.trim();
-  const seq = Number(createSeq.value);
-  if (!t) { showCreateError('Choose where to attach the instruction.'); return; }
-  if (!instructionId) { showCreateError('Select an Instruction ID.'); createInstructionId.focus(); return; }
+  if (!t || !instructionId) return;
   if (!text) { showCreateError('Instruction text cannot be empty.'); createText.focus(); return; }
-  if (!Number.isInteger(seq) || seq < 1) { showCreateError('Sequence must be a whole number of 1 or more.'); return; }
-
   createModalError.style.display = 'none';
   createState.busy = true;
   createConfirmBtn.disabled = createCancelBtn.disabled = true;
-  createConfirmBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Creating...';
+  createConfirmBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Adding…';
   const olpnId = createState.olpnId;
   try {
     const res = await apiCall('create_instruction', {
-      org: currentOrg,
-      olpnId,
-      targetType: t.type,
-      olpnDetailId: t.olpnDetailId,
-      instructionType: createType.value,
-      instructionId,
-      instructionText: text,
-      sequence: seq
+      org: currentOrg, olpnId, targetType: t.type, olpnDetailId: t.olpnDetailId, instructionType: createType.value,
+      instructionId, instructionText: text, sequence: Number(createSeq.value)
     });
     if (!res.success) {
       if (res.tokenInvalid) { closeCreateModal(true); handleTokenInvalid(); return; }
       createState.busy = false;
       createCancelBtn.disabled = false;
       syncCreateButton();
-      createConfirmBtn.innerHTML = '<i class="fas fa-plus"></i> Create';
+      createConfirmBtn.innerHTML = '<i class="fas fa-plus"></i> Add';
       showCreateError(res.error || 'Create failed');
       return;
     }
     closeCreateModal(true);
-    // Re-run the search so the new row arrives fully joined (order, task...).
-    if (lastSearchValue) await runSearch(lastSearchValue);
-    if (res.renumberWarning) {
-      showStatus(res.renumberWarning, 'warn');
-    } else if (res.visibleOnOlpn) {
-      showStatus(`Instruction created on oLPN ${olpnId} / ${res.target}: "${res.instructionText}"`, 'success');
-    } else {
-      showStatus(`Instruction "${res.instructionText}" was created (PK ${res.pk}), but oLPN ${olpnId} doesn't list it yet, so it may not appear in search results.`, 'warn');
-    }
+    await refresh();
+    if (res.renumberWarning) showStatus(res.renumberWarning, 'warn');
+    else if (res.visibleOnOlpn) showStatus(`Added to ${res.target}: "${res.instructionText}"`, 'success');
+    else showStatus(`"${res.instructionText}" was created (PK ${res.pk}), but oLPN ${olpnId} doesn't list it yet.`, 'warn');
   } catch (error) {
     console.error('Create error:', error);
     if (createState) {
       createState.busy = false;
       createCancelBtn.disabled = false;
       syncCreateButton();
-      createConfirmBtn.innerHTML = '<i class="fas fa-plus"></i> Create';
+      createConfirmBtn.innerHTML = '<i class="fas fa-plus"></i> Add';
     }
     showCreateError(error.message || 'Create failed');
   }
 }
-
 createTarget.addEventListener('change', syncCreateSequence);
 createType.addEventListener('change', syncCreateSequence);
 createInstructionId.addEventListener('change', syncCreateText);
@@ -915,245 +1031,83 @@ createCancelBtn.addEventListener('click', () => closeCreateModal());
 createModal.addEventListener('click', (e) => { if (e.target === createModal) closeCreateModal(); });
 createText.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !createConfirmBtn.disabled) confirmCreate(); });
 
-// Instruction cell: text + pencil icon; clicking the pencil swaps in an
-// inline editor that saves only InstructionText (by PK) via the backend.
-function renderInstructionCell(cell, text) {
-  cell.dataset.text = text == null ? '' : String(text);
-  const canEdit = !!cell.dataset.pk;
-  cell.innerHTML =
-    `<span class="instruction-text">${text == null || text === '' ? '&mdash;' : escapeHtml(text)}</span>` +
-    (canEdit
-      ? ` <button type="button" class="btn btn-link btn-sm p-0 ms-1 edit-instruction-btn" title="Edit instruction text"><i class="fas fa-pencil-alt"></i></button>` +
-        `<button type="button" class="btn btn-link btn-sm p-0 ms-2 delete-instruction-btn" title="Delete instruction"><i class="fas fa-trash-alt"></i></button>`
-      : '');
-  if (canEdit) {
-    cell.querySelector('.edit-instruction-btn').addEventListener('click', () => openInstructionEditor(cell));
-    cell.querySelector('.delete-instruction-btn').addEventListener('click', () => openDeleteModal({
-      text: cell.dataset.text,
-      run: async () => {
-        const res = await apiCall('delete_instruction', { org: currentOrg, pk: cell.dataset.pk });
-        if (res.success && lastResult) {
-          // Drop every row carrying this PK and re-render (keeps counts and
-          // reorder arrows correct).
-          lastResult.instructions = lastResult.instructions.filter((r) => String(r.PK) !== cell.dataset.pk);
-          // The backend renumbered the rest of the group to close the gap.
-          const seqs = new Map((res.sequences || []).map((x) => [String(x.pk), x.sequence]));
-          for (const r of lastResult.instructions) if (seqs.has(String(r.PK))) r.Sequence = seqs.get(String(r.PK));
-          if (lastResult.counts) lastResult.counts.instructions = lastResult.instructions.length;
-          renderResults(lastResult);
-          res.message = res.renumberWarning || `Instruction deleted: "${res.deletedText}"`;
-        }
-        return res;
-      }
-    }));
-  }
-}
+// ---------------------------------------------------------------- Delete modal (never a native confirm())
+const deleteModal = $('deleteModal');
+const deleteConfirmBtn = $('deleteConfirmBtn');
+const deleteCancelBtn = $('deleteCancelBtn');
+let pendingDelete = null; // { run, done }
 
-function handleTokenInvalid() {
-  token = null;
-  mainUI.style.display = 'none';
-  authSection.style.display = 'block';
-  showAuthStatus('Saved token expired or was rejected — please re-authenticate.', 'error');
-}
-
-// Delete confirmation modal (plain DOM, no Bootstrap JS — and never a native
-// confirm(), which blocks the page).
-const deleteModal = document.getElementById('deleteModal');
-const deleteModalText = document.getElementById('deleteModalText');
-const deleteModalError = document.getElementById('deleteModalError');
-const deleteConfirmBtn = document.getElementById('deleteConfirmBtn');
-const deleteCancelBtn = document.getElementById('deleteCancelBtn');
-let pendingDelete = null; // { text, run } — run() performs the delete and returns the API result
-
-function openDeleteModal(req) {
-  pendingDelete = req;
-  deleteModalText.textContent = req.text || '(no text)';
-  deleteModalError.style.display = 'none';
+function openDeleteModal({ title, lead, text, note, run, done }) {
+  pendingDelete = { run, done };
+  deleteModal.querySelector('#deleteModalTitle span').textContent = title || 'Delete?';
+  $('deleteModalLead').innerHTML = lead || 'Are you sure you want to delete this instruction?';
+  $('deleteModalText').textContent = text || '(no text)';
+  $('deleteModalNote').textContent = note || 'This cannot be undone.';
+  $('deleteModalError').style.display = 'none';
   deleteConfirmBtn.disabled = deleteCancelBtn.disabled = false;
-  deleteConfirmBtn.innerHTML = '<i class="fas fa-trash-alt"></i> Delete';
+  deleteConfirmBtn.innerHTML = '<i class="fas fa-trash-can"></i> Delete';
   deleteModal.style.display = 'flex';
   deleteCancelBtn.focus();
 }
-
 function closeDeleteModal() {
-  if (deleteConfirmBtn.disabled && pendingDelete) return; // delete in flight
+  if (deleteConfirmBtn.disabled && pendingDelete) return;
   deleteModal.style.display = 'none';
   pendingDelete = null;
 }
-
 async function confirmDelete() {
   const req = pendingDelete;
   if (!req) return;
   deleteConfirmBtn.disabled = deleteCancelBtn.disabled = true;
-  deleteConfirmBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Deleting...';
+  deleteConfirmBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Deleting…';
   try {
     const res = await req.run();
     if (!res.success) {
-      if (res.tokenInvalid) {
-        pendingDelete = null;
-        deleteModal.style.display = 'none';
-        handleTokenInvalid();
-        return;
-      }
-      deleteModalError.textContent = res.error || 'Delete failed';
-      deleteModalError.style.display = 'block';
+      if (res.tokenInvalid) { pendingDelete = null; deleteModal.style.display = 'none'; handleTokenInvalid(); return; }
+      $('deleteModalError').textContent = res.error || 'Delete failed';
+      $('deleteModalError').style.display = 'block';
       deleteConfirmBtn.disabled = deleteCancelBtn.disabled = false;
-      deleteConfirmBtn.innerHTML = '<i class="fas fa-trash-alt"></i> Delete';
+      deleteConfirmBtn.innerHTML = '<i class="fas fa-trash-can"></i> Delete';
+      if (res.stale) refresh();
       return;
     }
     pendingDelete = null;
     deleteModal.style.display = 'none';
-    showStatus(res.message || 'Deleted.', 'success');
+    await refresh();
+    if (res.warning || res.renumberWarning) showStatus(res.warning || res.renumberWarning, 'warn');
+    else showStatus(req.done ? req.done(res) : 'Deleted.', 'success');
   } catch (error) {
     console.error('Delete error:', error);
-    deleteModalError.textContent = error.message || 'Delete failed';
-    deleteModalError.style.display = 'block';
+    $('deleteModalError').textContent = error.message || 'Delete failed';
+    $('deleteModalError').style.display = 'block';
     deleteConfirmBtn.disabled = deleteCancelBtn.disabled = false;
-    deleteConfirmBtn.innerHTML = '<i class="fas fa-trash-alt"></i> Delete';
+    deleteConfirmBtn.innerHTML = '<i class="fas fa-trash-can"></i> Delete';
   }
 }
-
 deleteConfirmBtn.addEventListener('click', confirmDelete);
 deleteCancelBtn.addEventListener('click', closeDeleteModal);
 deleteModal.addEventListener('click', (e) => { if (e.target === deleteModal) closeDeleteModal(); });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
+  closeDiffPopover();
   if (deleteModal.style.display === 'flex') closeDeleteModal();
   if (createModal.style.display === 'flex') closeCreateModal();
+  if (serviceModal.style.display === 'flex') closeServiceModal();
 });
 
-function openInstructionEditor(cell) {
-  const original = cell.dataset.text;
-  cell.innerHTML = `
-    <div class="d-flex gap-1 align-items-center instruction-editor">
-      <input type="text" class="form-control form-control-sm" maxlength="500" />
-      <button type="button" class="btn btn-success btn-sm save-btn" title="Save"><i class="fas fa-check"></i></button>
-      <button type="button" class="btn btn-outline-secondary btn-sm cancel-btn" title="Cancel"><i class="fas fa-times"></i></button>
-    </div>`;
-  const input = cell.querySelector('input');
-  const saveBtn = cell.querySelector('.save-btn');
-  const cancelBtn = cell.querySelector('.cancel-btn');
-  input.value = original;
-  input.focus();
-  input.select();
-
-  const cancel = () => renderInstructionCell(cell, original);
-  const save = async () => {
-    const newText = input.value.trim();
-    if (!newText) {
-      showStatus('Instruction text cannot be empty.', 'error');
-      return;
-    }
-    if (newText === original) {
-      cancel();
-      return;
-    }
-    input.disabled = saveBtn.disabled = cancelBtn.disabled = true;
-    saveBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
-    try {
-      const res = await apiCall('update_instruction', { org: currentOrg, pk: cell.dataset.pk, instructionText: newText });
-      if (!res.success) {
-        if (res.tokenInvalid) {
-          handleTokenInvalid();
-          return;
-        }
-        showStatus(res.error || 'Update failed', 'error');
-        input.disabled = saveBtn.disabled = cancelBtn.disabled = false;
-        saveBtn.innerHTML = '<i class="fas fa-check"></i>';
-        return;
-      }
-      // Same PK can appear on more than one row — update them all.
-      if (lastResult) {
-        for (const r of lastResult.instructions) {
-          if (String(r.PK) === cell.dataset.pk) r.InstructionText = res.instructionText;
-        }
-        renderResults(lastResult);
-      }
-      showStatus(`Instruction updated: "${res.previousText}" → "${res.instructionText}"`, 'success');
-    } catch (error) {
-      console.error('Update error:', error);
-      showStatus(error.message || 'Update failed', 'error');
-      input.disabled = saveBtn.disabled = cancelBtn.disabled = false;
-      saveBtn.innerHTML = '<i class="fas fa-check"></i>';
-    }
-  };
-
-  saveBtn.addEventListener('click', save);
-  cancelBtn.addEventListener('click', cancel);
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') save();
-    else if (e.key === 'Escape') cancel();
-  });
-}
-
-async function runSearch(value) {
-  lastSearchValue = value;
-  hideStatus();
-  resultsEl.style.display = 'none';
-  if (!value) {
-    showStatus('Enter a value to search for', 'error');
-    return;
-  }
-
-  showStatus('Searching...', 'info');
-  searchBtn.disabled = true;
-  try {
-    const res = await apiCall('search', { org: currentOrg, mode: 'auto', value });
-    if (!res.success) {
-      if (res.tokenInvalid) {
-        token = null;
-        mainUI.style.display = 'none';
-        authSection.style.display = 'block';
-        showAuthStatus('Saved token expired or was rejected — please re-authenticate.', 'error');
-      } else {
-        showStatus(res.error || 'Search failed', 'error');
-      }
-      return;
-    }
-    hideStatus();
-    lastResult = res;
-    renderResults(res);
-    if ((res.counts?.instructions ?? 0) === 0) {
-      showStatus(res.fellBackToOlpn
-        ? 'No matching order — searched as an oLPN, and no instructions were found.'
-        : 'Search completed — no instructions found for this order.', 'warn');
-    }
-  } catch (error) {
-    console.error('Search error:', error);
-    showStatus(error.message || 'Search failed', 'error');
-  } finally {
-    searchBtn.disabled = false;
-  }
-}
-
-orgInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') authenticate();
-});
-valueInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') runSearch(valueInput.value.trim());
-});
-searchBtn.addEventListener('click', () => runSearch(valueInput.value.trim()));
-
-// Simple View: hides everything but Seq / Type / Instruction (and plain VAS
-// step lists). Pure CSS on #results, so toggling never re-fetches. Default
-// off; remembered per browser in localStorage (a convenience only — any
-// storage error just means the default).
+// ---------------------------------------------------------------- Simple / Detailed view
+// Simple = read-only and quiet (no edit tools, no IDs, no empty lines, no
+// diagnostics). Remembered per browser; the old Simple View key is reused.
 const SIMPLE_VIEW_KEY = 'findinstructions.simpleView';
-const simpleViewBox = document.getElementById('simpleView');
-function applySimpleView(on) {
-  resultsEl.classList.toggle('simple-view', on);
+function applyView(view) {
+  document.body.classList.toggle('simple', view === 'simple');
+  document.querySelectorAll('#viewSwitch button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.view === view)));
 }
-try {
-  simpleViewBox.checked = localStorage.getItem(SIMPLE_VIEW_KEY) === '1';
-} catch (e) {
-  simpleViewBox.checked = false;
-}
-applySimpleView(simpleViewBox.checked);
-simpleViewBox.addEventListener('change', () => {
-  applySimpleView(simpleViewBox.checked);
-  try {
-    localStorage.setItem(SIMPLE_VIEW_KEY, simpleViewBox.checked ? '1' : '0');
-  } catch (e) { /* storage unavailable: setting just isn't remembered */ }
-});
+let initialView = 'detailed';
+try { if (localStorage.getItem(SIMPLE_VIEW_KEY) === '1') initialView = 'simple'; } catch (e) { /* default */ }
+applyView(initialView);
+document.querySelectorAll('#viewSwitch button').forEach((b) => b.addEventListener('click', () => {
+  applyView(b.dataset.view);
+  try { localStorage.setItem(SIMPLE_VIEW_KEY, b.dataset.view === 'simple' ? '1' : '0'); } catch (e) { /* not remembered */ }
+}));
 
 init();
