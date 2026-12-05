@@ -41,7 +41,7 @@ const VAS_EXECUTION_URL = (() => {
   const v = (process.env.VAS_EXECUTION_URL || 'https://vasexecution.vercel.app').trim();
   return /^off$/i.test(v) || !/^https?:\/\//i.test(v) ? null : v.replace(/\/+$/, '');
 })();
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 
 async function forwardUsageEvent(payload) {
   if (!USAGE_INGEST_URL) {
@@ -624,6 +624,28 @@ async function findInstructions({ org, mode, value }, token) {
     o.orderId = sharedValue(taskDetails.filter((td) => td.OlpnId === o.olpnId), 'OrderId');
   }
 
+  // Item images (item master ImageUrl) for the line headers — one search for
+  // every item on the active oLPNs. Passive: items without an image, or any
+  // failure, simply get no thumbnail.
+  const itemImages = {};
+  const itemIds = [...new Set(activeOlpns.flatMap((o) => (o.targets || []).map((t) => t.itemId)).filter(Boolean))];
+  if (itemIds.length) {
+    try {
+      const query = `ItemId IN (${itemIds.map((id) => `'${escapeQuoted(id)}'`).join(',')})`;
+      const resp = await mawmPost('/item-master/api/item-master/item/search', token, orgUpper, {
+        Query: query, Size: itemIds.length, Template: { ItemId: null, ImageUrl: null }
+      });
+      logCall('itemImages', '/item-master/api/item-master/item/search', query, resp);
+      for (const it of Array.isArray(resp.data) ? resp.data : []) {
+        const url = it && typeof it.ImageUrl === 'string' ? it.ImageUrl.trim() : '';
+        if (it.ItemId && /^https?:\/\//i.test(url)) itemImages[it.ItemId] = url;
+      }
+    } catch (e) {
+      if (e.tokenInvalid) throw e;
+      calls.push({ label: 'itemImages', endpoint: '/item-master/api/item-master/item/search', error: e.message });
+    }
+  }
+
   // 6. Unmatched diagnostics.
   const matchedRequestorIds = new Set(instructionRows.map((r) => String(r.InstructionRequestorId)));
   const olpnDetailsNoInstruction = [];
@@ -649,6 +671,7 @@ async function findInstructions({ org, mode, value }, token) {
     vasServices,
     vasExecutionUrl: VAS_EXECUTION_URL,
     activeOlpns,
+    itemImages,
     counts: {
       taskDetails: taskDetails.length,
       olpnsLooked: olpnIds.size,

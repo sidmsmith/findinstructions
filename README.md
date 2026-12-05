@@ -159,6 +159,13 @@ Simple View checkbox): edit tools only show on hover, so the page reads
 cleanly without a separate read-only mode. Each Pick/Pack instruction shows
 only its text and, when set, its Process.
 
+v2.3: header/line sections with nothing on them are hidden; the summary is a
+row of count chips (the "Order …" title only for order searches, no
+"matched as" badge); each line shows a small item thumbnail from the item
+master `ImageUrl` (one `item-master/item/search` per search, `ItemId IN
+(…)`), with a larger image on hover — no image, or one that fails to load,
+shows nothing.
+
 Static UI: `public/index.html`, `public/styles.css` (Manhattan 2026 colors,
 Sora / Karla; no Bootstrap), `public/script.js`.
 

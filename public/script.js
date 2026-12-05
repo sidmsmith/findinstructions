@@ -223,15 +223,17 @@ function render() {
   // Summary
   const picks = instructions.filter((r) => r.InstructionType === 'Pick').length;
   const packs = instructions.filter((r) => r.InstructionType === 'Pack').length;
-  const title = res.mode === 'order' ? `Order <span class="mono">${esc(res.value)}</span>` : `oLPN <span class="mono">${esc(res.value)}</span>`;
+  const chip = (n, label, cls = '') => `<span class="chip ${cls}"><b>${n}</b> ${label}</span>`;
+  const cancelled = res.counts?.olpnsExcludedCancelled || 0;
   $('summary').innerHTML = `
-    <span class="title">${title}</span>
-    <span class="matched">${res.mode === 'order' ? 'Matched as order' : res.fellBackToOlpn ? 'No order — matched as oLPN' : 'Matched as oLPN'}</span>
-    <span class="stat"><b>${olpns.length}</b> oLPN${olpns.length === 1 ? '' : 's'}</span>
-    <span class="stat"><b>${picks}</b> Pick</span>
-    <span class="stat"><b>${packs}</b> Pack</span>
-    <span class="stat"><b>${services.length}</b> Process Need${services.length === 1 ? '' : 's'}</span>
-    ${res.counts?.olpnsExcludedCancelled ? `<span class="stat">${res.counts.olpnsExcludedCancelled} cancelled oLPN(s) hidden</span>` : ''}`;
+    ${res.mode === 'order' ? `<span class="title">Order <span class="mono">${esc(res.value)}</span></span>` : ''}
+    <span class="chips">
+      ${res.mode === 'order' ? chip(olpns.length, `oLPN${olpns.length === 1 ? '' : 's'}`) : ''}
+      ${chip(picks, 'Pick')}
+      ${chip(packs, 'Pack')}
+      ${chip(services.length, `Process Need${services.length === 1 ? '' : 's'}`)}
+      ${cancelled ? chip(cancelled, `cancelled oLPN${cancelled === 1 ? '' : 's'} hidden`, 'muted-chip') : ''}
+    </span>`;
 
   olpnList.innerHTML = olpns.map((o) => olpnCardHtml(o, instructions, services)).join('') ||
     '<div class="panel muted">No active oLPNs.</div>';
@@ -259,7 +261,9 @@ function olpnCardHtml(o, instructions, services) {
   return `
   <article class="olpn" data-olpn="${esc(o.olpnId)}">
     <div class="olpn-head">
-      <div><div class="olpn-label">oLPN</div><div class="olpn-id">${esc(o.olpnId)}</div></div>
+      <div class="olpn-label">oLPN</div>
+      <div class="olpn-row">
+      <span class="olpn-id">${esc(o.olpnId)}</span>
       ${o.status ? olpnStatusPill(o.status) : ''}
       ${o.orderId ? `<span class="olpn-meta">Order <b class="mono">${esc(o.orderId)}</b></span>` : ''}
       <div class="olpn-actions">
@@ -267,8 +271,9 @@ function olpnCardHtml(o, instructions, services) {
         <button type="button" class="btn small edit-only" data-act="add-ins"><i class="fas fa-plus"></i> Instruction</button>
         ${canAddVas ? `<button type="button" class="btn small edit-only" data-act="add-svc"><i class="fas fa-plus"></i> Process Need</button>` : ''}
       </div>
+      </div>
     </div>
-    ${targets.map((t) => targetHtml(o, t, rows, svcs)).join('')}
+    ${targets.map((t) => targetHtml(o, t, rows, svcs)).join('') || '<div class="target"><span class="target-empty">No Pick, Pack or VAS instructions on this oLPN yet.</span></div>'}
   </article>`;
 }
 
@@ -283,16 +288,17 @@ function targetHtml(o, t, rows, svcs) {
   const name = isHeader ? 'oLPN header' : `Line ${esc(t.olpnDetailId)}`;
   const sub = isHeader ? 'applies to the whole oLPN'
     : [t.itemId ? `Item <b class="mono">${esc(t.itemId)}</b>` : '', t.quantity != null ? `Qty ${esc(t.quantity)}` : '', orderLine ? `Order line ${esc(orderLine)}` : ''].filter(Boolean).join(' · ');
-  const empty = !pick.length && !pack.length && !mySvcs.length;
+  if (!pick.length && !pack.length && !mySvcs.length) return ''; // nothing on it: not shown
+  const img = !isHeader && t.itemId && lastResult.itemImages && lastResult.itemImages[t.itemId];
+  const thumb = img ? `<span class="thumb" data-img="${esc(img)}" data-item="${esc(t.itemId)}"><img src="${esc(img)}" alt="" loading="lazy" onerror="this.parentNode.remove()"></span>` : '';
   return `
-    <section class="target${empty ? ' is-empty' : ''}" data-target="${esc(t.key)}" data-requestor="${esc(t.requestorId || '')}">
-      <div class="target-head"><span class="target-name">${name}</span><span class="target-sub">${sub}</span></div>
-      ${empty ? '<div class="target-empty">Nothing on this ' + (isHeader ? 'header' : 'line') + ' yet.</div>' : `
+    <section class="target" data-target="${esc(t.key)}" data-requestor="${esc(t.requestorId || '')}">
+      <div class="target-head">${thumb}<span class="target-name">${name}</span><span class="target-sub">${sub}</span></div>
       <div class="lanes">
         ${pick.length ? laneHtml('Pick', pick) : ''}
         ${pack.length ? laneHtml('Pack', pack) : ''}
         ${mySvcs.map((s) => serviceHtml(s)).join('')}
-      </div>`}
+      </div>
     </section>`;
 }
 
@@ -470,6 +476,33 @@ document.addEventListener('click', (e) => {
 }, true);
 window.addEventListener('scroll', closeDiffPopover, true);
 window.addEventListener('resize', closeDiffPopover);
+
+// ---------------------------------------------------------------- item image hover
+function hideImgPeek() { const p = $('imgPeek'); if (p) p.remove(); }
+olpnList.addEventListener('mouseover', (e) => {
+  const th = e.target.closest && e.target.closest('.thumb');
+  if (!th || $('imgPeek')) return;
+  const peek = document.createElement('div');
+  peek.id = 'imgPeek';
+  peek.className = 'img-peek';
+  peek.innerHTML = `<img src="${esc(th.dataset.img)}" alt=""><div class="img-peek-cap">Item <b class="mono">${esc(th.dataset.item)}</b></div>`;
+  document.body.appendChild(peek);
+  const place = () => {
+    const r = th.getBoundingClientRect();
+    const w = peek.offsetWidth, h = peek.offsetHeight;
+    const vw = document.documentElement.clientWidth, vh = window.innerHeight;
+    peek.style.left = `${Math.max(8, Math.min(r.left, vw - w - 8))}px`;
+    peek.style.top = `${r.bottom + 8 + h <= vh - 8 ? r.bottom + 8 : Math.max(8, r.top - h - 8)}px`;
+  };
+  place();
+  peek.querySelector('img').addEventListener('load', place);
+  peek.querySelector('img').addEventListener('error', hideImgPeek);
+});
+olpnList.addEventListener('mouseout', (e) => {
+  const th = e.target.closest && e.target.closest('.thumb');
+  if (th && !th.contains(e.relatedTarget)) hideImgPeek();
+});
+window.addEventListener('scroll', hideImgPeek, true);
 
 // ---------------------------------------------------------------- lookups
 function findSvcStep(servicePk, stepPk) {
