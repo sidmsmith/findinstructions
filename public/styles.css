@@ -47,9 +47,6 @@ button { font-family: inherit; }
 .search button:hover { background: var(--mint); }
 .search button:disabled { opacity: .6; cursor: default; }
 .appbar-right { margin-left: auto; display: flex; align-items: center; gap: 12px; }
-.segmented { display: inline-flex; background: rgba(255,255,255,.1); border-radius: 999px; padding: 3px; }
-.segmented button { border: 0; background: transparent; color: #CFEDE4; font-weight: 600; font-size: 13px; padding: 6px 14px; border-radius: 999px; cursor: pointer; }
-.segmented button[aria-checked="true"] { background: #fff; color: var(--ink); }
 .org-chip { font-family: var(--mono); font-size: 12px; background: rgba(15,230,119,.15); color: var(--mint); border: 1px solid rgba(57,255,153,.35); border-radius: 999px; padding: 4px 10px; }
 
 /* ---------- Page ---------- */
@@ -199,9 +196,6 @@ select.field { cursor: pointer; }
 .diagnostics summary { cursor: pointer; font-weight: 700; color: var(--muted); }
 .diagnostics pre { background: #062221; color: #CFE9E1; padding: 12px; border-radius: 10px; max-height: 420px; overflow: auto; font-size: 12px; }
 
-/* Simple view: read-only and quiet */
-body.simple .detail-only, body.simple .tools, body.simple .add-link, body.simple .olpn-actions .edit-only,
-body.simple .item-meta, body.simple .lock, body.simple .step-qty, body.simple .target.is-empty, body.simple .lane-count { display: none !important; }
 
 /* ---------- Modals ---------- */
 .modal { display: none; position: fixed; inset: 0; background: rgba(4,25,24,.55); align-items: center; justify-content: center; z-index: 1050; padding: 16px; }

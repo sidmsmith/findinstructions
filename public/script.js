@@ -60,7 +60,6 @@ function handleTokenInvalid() {
   token = null;
   mainUI.style.display = 'none';
   searchForm.style.display = 'none';
-  $('viewSwitch').style.display = 'none';
   authSection.style.display = 'block';
   showAuthStatus('Saved token expired or was rejected — please re-authenticate.', 'error');
 }
@@ -81,7 +80,6 @@ function enterMainUI() {
   authSection.style.display = 'none';
   mainUI.style.display = 'block';
   searchForm.style.display = 'flex';
-  $('viewSwitch').style.display = 'inline-flex';
   const chip = $('orgChip');
   chip.textContent = currentOrg;
   chip.style.display = 'inline-block';
@@ -233,7 +231,7 @@ function render() {
     <span class="stat"><b>${picks}</b> Pick</span>
     <span class="stat"><b>${packs}</b> Pack</span>
     <span class="stat"><b>${services.length}</b> Process Need${services.length === 1 ? '' : 's'}</span>
-    ${res.counts?.olpnsExcludedCancelled ? `<span class="stat detail-only">${res.counts.olpnsExcludedCancelled} cancelled oLPN(s) hidden</span>` : ''}`;
+    ${res.counts?.olpnsExcludedCancelled ? `<span class="stat">${res.counts.olpnsExcludedCancelled} cancelled oLPN(s) hidden</span>` : ''}`;
 
   olpnList.innerHTML = olpns.map((o) => olpnCardHtml(o, instructions, services)).join('') ||
     '<div class="panel muted">No active oLPNs.</div>';
@@ -312,13 +310,12 @@ function instructionItemHtml(r) {
   const grp = insGroups.get(pk) || [];
   const i = grp.indexOf(pk);
   const meta = [
-    r.Process ? `<span>Process <b>${esc(r.Process)}</b></span>` : '',
-    `<span>PK ${esc(pk)}</span>`
+    r.Process ? `<span>Process <b>${esc(r.Process)}</b></span>` : ''
   ].filter(Boolean).join('');
   return `
     <li class="item" data-pk="${esc(pk)}">
       <span class="num">${esc(r.Sequence ?? '–')}</span>
-      <div class="item-body"><div class="item-text">${esc(r.InstructionText || '—')}</div><div class="item-meta">${meta}</div></div>
+      <div class="item-body"><div class="item-text">${esc(r.InstructionText || '—')}</div>${meta ? `<div class="item-meta">${meta}</div>` : ''}</div>
       <div class="tools">
         ${grp.length > 1 ? `<button type="button" class="icon-btn" data-act="ins-up" title="Move up"${i <= 0 ? ' disabled' : ''}><i class="fas fa-arrow-up"></i></button>
         <button type="button" class="icon-btn" data-act="ins-down" title="Move down"${i === grp.length - 1 ? ' disabled' : ''}><i class="fas fa-arrow-down"></i></button>` : ''}
@@ -338,7 +335,7 @@ function serviceHtml(svc) {
         <span class="svc-kicker"><i class="fas fa-screwdriver-wrench"></i> VAS</span>
         <span class="svc-name">${label}</span>
         ${vasStatusPill(svc.StatusId, svc.Status)}
-        ${!editable ? `<span class="lock detail-only"><i class="fas fa-lock"></i> started in WM — delete it and add it again to reset</span>` : ''}
+        ${!editable ? `<span class="lock"><i class="fas fa-lock"></i> started in WM — delete it and add it again to reset</span>` : ''}
         <div class="tools">
           ${editable ? `<button type="button" class="icon-btn" data-act="svc-replace" title="Replace with another Process Need"><i class="fas fa-right-left"></i></button>` : ''}
           <button type="button" class="icon-btn del" data-act="svc-del" title="Delete Process Need"><i class="fas fa-trash-can"></i></button>
@@ -1218,21 +1215,5 @@ document.addEventListener('keydown', (e) => {
   if (createModal.style.display === 'flex') closeCreateModal();
   if (serviceModal.style.display === 'flex') closeServiceModal();
 });
-
-// ---------------------------------------------------------------- Simple / Detailed view
-// Simple = read-only and quiet (no edit tools, no IDs, no empty lines, no
-// diagnostics). Remembered per browser; the old Simple View key is reused.
-const SIMPLE_VIEW_KEY = 'findinstructions.simpleView';
-function applyView(view) {
-  document.body.classList.toggle('simple', view === 'simple');
-  document.querySelectorAll('#viewSwitch button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.view === view)));
-}
-let initialView = 'detailed';
-try { if (localStorage.getItem(SIMPLE_VIEW_KEY) === '1') initialView = 'simple'; } catch (e) { /* default */ }
-applyView(initialView);
-document.querySelectorAll('#viewSwitch button').forEach((b) => b.addEventListener('click', () => {
-  applyView(b.dataset.view);
-  try { localStorage.setItem(SIMPLE_VIEW_KEY, b.dataset.view === 'simple' ? '1' : '0'); } catch (e) { /* not remembered */ }
-}));
 
 init();

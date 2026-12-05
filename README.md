@@ -140,10 +140,10 @@ never resolved) are surfaced in the UI rather than silently dropped.
   Execution (with `&diff=Y` when a step differs). Base URL from the
   `VAS_EXECUTION_URL` env var (default `https://vasexecution.vercel.app`;
   `off` hides the links).
-- Both stay visible in the Simple view. Pick/Pack instructions get neither —
+- Pick/Pack instructions get neither —
   VAS Execution doesn't show them.
 
-## Layout (v2.0) and Simple / Detailed view
+## Layout (v2.0)
 
 Results are grouped **by oLPN**: one card per active oLPN (status, order,
 "VAS Execution ↗", **+ Instruction** and **+ Process Need**), then a section
@@ -154,12 +154,10 @@ Edit, delete and up/down tools appear when you hover a row; successes show
 as a toast, errors and warnings as a banner. After every write the search is
 re-run, so the page always shows MAWM's real state.
 
-The **Simple / Detailed** switch in the header replaces the old Simple View
-checkbox. **Simple** is read-only and quiet: no edit tools or Add buttons,
-no IDs / task / requestor details, no step quantities, no empty header or
-line sections, no unmatched panel or diagnostics. It's a CSS class
-(`simple`) on `<body>`, so switching never re-fetches; remembered per
-browser in `localStorage` (`findinstructions.simpleView`, same key as before).
+There's one view (v2.2 dropped the Simple / Detailed switch and the older
+Simple View checkbox): edit tools only show on hover, so the page reads
+cleanly without a separate read-only mode. Each Pick/Pack instruction shows
+only its text and, when set, its Process.
 
 Static UI: `public/index.html`, `public/styles.css` (Manhattan 2026 colors,
 Sora / Karla; no Bootstrap), `public/script.js`.

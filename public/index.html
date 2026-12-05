@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Find Instructions v2.1.0</title>
+  <title>Find Instructions v2.2.0</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700&family=Karla:wght@400;500;700&family=IBM+Plex+Mono:wght@500&display=swap" rel="stylesheet">
@@ -26,10 +26,6 @@
         <button id="searchBtn" type="submit">Search</button>
       </form>
       <div class="appbar-right">
-        <div id="viewSwitch" class="segmented" role="radiogroup" aria-label="View" style="display:none;">
-          <button type="button" data-view="simple" role="radio">Simple</button>
-          <button type="button" data-view="detailed" role="radio">Detailed</button>
-        </div>
         <span id="orgChip" class="org-chip" style="display:none;"></span>
       </div>
     </div>
@@ -55,11 +51,11 @@
       <div id="results" style="display:none;">
         <div id="summary" class="summary"></div>
         <div id="olpnList"></div>
-        <div id="unmatchedSection" class="detail-only panel" style="display:none;">
+        <div id="unmatchedSection" class="panel" style="display:none;">
           <h3><i class="fas fa-circle-info"></i> Not matched</h3>
           <ul id="unmatchedList"></ul>
         </div>
-        <details class="diagnostics detail-only">
+        <details class="diagnostics">
           <summary>Raw API responses / diagnostics</summary>
           <pre id="rawOutput"></pre>
         </details>
