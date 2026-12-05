@@ -312,9 +312,6 @@ function instructionItemHtml(r) {
   const grp = insGroups.get(pk) || [];
   const i = grp.indexOf(pk);
   const meta = [
-    r.InstructionId ? `<span>ID <b>${esc(r.InstructionId)}</b></span>` : '',
-    r.TaskId ? `<span>Task <b>${esc(r.TaskId)}</b>${r.TaskDetailId ? ` / ${esc(r.TaskDetailId)}` : ''}${r.TaskDetailStatus ? ` (${esc(r.TaskDetailStatus)})` : ''}</span>` : '',
-    `<span>Requestor <b>${esc(r.InstructionRequestorId)}</b></span>`,
     r.Process ? `<span>Process <b>${esc(r.Process)}</b></span>` : '',
     `<span>PK ${esc(pk)}</span>`
   ].filter(Boolean).join('');
@@ -849,18 +846,145 @@ async function openServiceModal({ olpnId, replace }) {
   }
   syncServiceOptions();
   $('serviceForm').style.display = 'block';
-  $('serviceType').focus();
+  pickerBtn.disabled = false;
+  pickerBtn.focus();
 }
 
 // Process Needs not already on the chosen target.
 function syncServiceOptions() {
   const requestorId = serviceState.replace ? String(serviceState.replace.ServiceRequestorId) : $('serviceTarget').value;
   const onTarget = new Set((lastResult.vasServices || []).filter((s) => String(s.ServiceRequestorId) === requestorId).map((s) => s.ProvidedServiceId));
+  pickerItems = vasCatalog.filter((s) => !onTarget.has(s.id));
   $('serviceType').innerHTML = '<option value="">— Choose a Process Need —</option>' +
-    vasCatalog.filter((s) => !onTarget.has(s.id)).map((s) =>
-      `<option value="${esc(s.id)}">${esc(s.id)}${s.description && s.description !== s.id ? ` — ${esc(s.description)}` : ''} (${s.steps.length} step${s.steps.length === 1 ? '' : 's'})</option>`).join('');
+    pickerItems.map((s) => `<option value="${esc(s.id)}">${esc(s.id)}</option>`).join('');
+  syncPickerLabel();
   syncServicePreview();
 }
+
+// ---- Process Need picker: a custom list instead of the native dropdown so
+// hovering an entry for 1 s can show its steps and instructions. The hidden
+// #serviceType select still holds the value (change events drive the rest).
+const PEEK_DELAY_MS = 1000;
+const pickerBtn = $('servicePickerBtn');
+let pickerItems = [];
+let pickerList = null;   // <ul> while open
+let pickerActive = -1;   // keyboard / hover highlight
+let peekTimer = null;
+
+function stepsLabel(n) { return `${n} step${n === 1 ? '' : 's'}`; }
+function syncPickerLabel() {
+  const def = pickerItems.find((s) => s.id === $('serviceType').value);
+  const label = pickerBtn.querySelector('.picker-label');
+  label.textContent = def ? `${def.id} (${stepsLabel(def.steps.length)})` : '— Choose a Process Need —';
+  label.classList.toggle('placeholder', !def);
+}
+function openPicker() {
+  if (pickerList || !pickerItems.length) return;
+  const cur = $('serviceType').value;
+  pickerList = document.createElement('ul');
+  pickerList.className = 'picker-list';
+  pickerList.setAttribute('role', 'listbox');
+  pickerList.innerHTML = pickerItems.map((s, i) => `
+    <li role="option" data-i="${i}" aria-selected="${s.id === cur}">
+      <span>${esc(s.id)}</span>
+      ${s.description && s.description !== s.id ? `<span class="opt-desc">${esc(s.description)}</span>` : ''}
+      <span class="opt-steps">${stepsLabel(s.steps.length)}</span>
+    </li>`).join('');
+  document.body.appendChild(pickerList);
+  const r = pickerBtn.getBoundingClientRect();
+  const below = window.innerHeight - r.bottom - 12;
+  const above = r.top - 12;
+  pickerList.style.left = `${r.left}px`;
+  pickerList.style.width = `${r.width}px`;
+  if (below >= 220 || below >= above) { pickerList.style.top = `${r.bottom + 4}px`; pickerList.style.maxHeight = `${Math.max(120, below)}px`; }
+  else { pickerList.style.bottom = `${window.innerHeight - r.top + 4}px`; pickerList.style.maxHeight = `${above}px`; }
+  pickerBtn.setAttribute('aria-expanded', 'true');
+  pickerList.addEventListener('mousemove', (e) => {
+    const li = e.target.closest('li[data-i]');
+    if (li && Number(li.dataset.i) !== pickerActive) setPickerActive(Number(li.dataset.i), false);
+  });
+  pickerList.addEventListener('mouseleave', () => { setPickerActive(-1, false); });
+  pickerList.addEventListener('mousedown', (e) => e.preventDefault()); // keep focus on the button
+  pickerList.addEventListener('click', (e) => {
+    const li = e.target.closest('li[data-i]');
+    if (li) choosePickerItem(Number(li.dataset.i));
+  });
+  const ci = pickerItems.findIndex((s) => s.id === cur);
+  if (ci >= 0) setPickerActive(ci, true, false);
+}
+function closePicker() {
+  hidePeek();
+  if (!pickerList) return;
+  pickerList.remove();
+  pickerList = null;
+  pickerActive = -1;
+  pickerBtn.setAttribute('aria-expanded', 'false');
+}
+function setPickerActive(i, scroll, peek = true) {
+  pickerActive = i;
+  hidePeek();
+  if (!pickerList) return;
+  pickerList.querySelectorAll('li').forEach((li) => li.classList.toggle('active', Number(li.dataset.i) === i));
+  const li = pickerList.querySelector(`li[data-i="${i}"]`);
+  if (!li) return;
+  if (scroll) li.scrollIntoView({ block: 'nearest' });
+  if (peek) peekTimer = setTimeout(() => showPeek(pickerItems[i], li), PEEK_DELAY_MS);
+}
+function choosePickerItem(i) {
+  const s = pickerItems[i];
+  if (!s) return;
+  $('serviceType').value = s.id;
+  $('serviceType').dispatchEvent(new Event('change'));
+  closePicker();
+  pickerBtn.focus();
+}
+function showPeek(def, li) {
+  hidePeek();
+  if (!def || !pickerList) return;
+  const peek = document.createElement('div');
+  peek.id = 'needPeek';
+  peek.className = 'need-peek';
+  peek.innerHTML = `<h4>${esc(def.id)}</h4>
+    ${def.description && def.description !== def.id ? `<p class="peek-desc">${esc(def.description)}</p>` : ''}
+    <ol>${def.steps.map((st) => `<li>${esc(st.description)}<ul>${st.instructions.map((i) => `<li>${esc(i.text)}</li>`).join('') || '<li><i>no instructions</i></li>'}</ul></li>`).join('')}</ol>`;
+  document.body.appendChild(peek);
+  // Beside the list (right, else left, else over it), level with the entry.
+  const lr = pickerList.getBoundingClientRect();
+  const ir = li.getBoundingClientRect();
+  const w = peek.offsetWidth, h = peek.offsetHeight;
+  const vw = document.documentElement.clientWidth, vh = window.innerHeight;
+  let left = lr.right + 8;
+  if (left + w > vw - 8) left = lr.left - w - 8 >= 8 ? lr.left - w - 8 : Math.max(8, vw - w - 8);
+  peek.style.left = `${left}px`;
+  peek.style.top = `${Math.max(8, Math.min(ir.top - 8, vh - h - 8))}px`;
+}
+function hidePeek() {
+  clearTimeout(peekTimer);
+  peekTimer = null;
+  const p = $('needPeek');
+  if (p) p.remove();
+}
+pickerBtn.addEventListener('click', () => (pickerList ? closePicker() : openPicker()));
+pickerBtn.addEventListener('keydown', (e) => {
+  if (['ArrowDown', 'ArrowUp'].includes(e.key)) {
+    e.preventDefault();
+    if (!pickerList) { openPicker(); if (pickerActive < 0) setPickerActive(0, true); return; }
+    const n = pickerItems.length;
+    setPickerActive(pickerActive < 0 ? 0 : (pickerActive + (e.key === 'ArrowDown' ? 1 : -1) + n) % n, true);
+  } else if ((e.key === 'Enter' || e.key === ' ') && pickerList) {
+    e.preventDefault();
+    if (pickerActive >= 0) choosePickerItem(pickerActive); else closePicker();
+  } else if (e.key === 'Escape' && pickerList) {
+    e.preventDefault();
+    e.stopPropagation();
+    closePicker();
+  } else if (e.key === 'Tab') closePicker();
+});
+document.addEventListener('mousedown', (e) => {
+  if (pickerList && !pickerList.contains(e.target) && !pickerBtn.contains(e.target)) closePicker();
+});
+window.addEventListener('resize', closePicker);
+serviceModal.querySelector('.modal-card').addEventListener('scroll', closePicker);
 
 function syncServicePreview() {
   const def = vasCatalog && vasCatalog.find((s) => s.id === $('serviceType').value);
@@ -875,6 +999,7 @@ function syncServicePreview() {
 function showServiceError(msg) { const el = $('serviceModalError'); el.textContent = msg; el.style.display = 'block'; }
 function closeServiceModal(force) {
   if (!force && serviceState && serviceState.busy) return;
+  closePicker();
   serviceModal.style.display = 'none';
   serviceState = null;
 }
@@ -884,7 +1009,7 @@ async function confirmService() {
   const providedServiceId = $('serviceType').value;
   if (!providedServiceId) return;
   serviceState.busy = true;
-  $('serviceConfirmBtn').disabled = $('serviceCancelBtn').disabled = true;
+  $('serviceConfirmBtn').disabled = $('serviceCancelBtn').disabled = pickerBtn.disabled = true;
   $('serviceConfirmBtn').innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving…';
   const { olpnId, replace } = serviceState;
   const res = replace
@@ -893,7 +1018,7 @@ async function confirmService() {
   if (!res.success) {
     if (res.tokenInvalid) { closeServiceModal(true); return handleTokenInvalid(); }
     serviceState.busy = false;
-    $('serviceCancelBtn').disabled = false;
+    $('serviceCancelBtn').disabled = pickerBtn.disabled = false;
     $('serviceConfirmBtn').innerHTML = replace ? '<i class="fas fa-right-left"></i> Replace' : '<i class="fas fa-plus"></i> Add';
     syncServicePreview();
     return showServiceError(res.error || 'Save failed');
@@ -905,7 +1030,7 @@ async function confirmService() {
 }
 
 $('serviceTarget').addEventListener('change', syncServiceOptions);
-$('serviceType').addEventListener('change', syncServicePreview);
+$('serviceType').addEventListener('change', () => { syncPickerLabel(); syncServicePreview(); });
 $('serviceConfirmBtn').addEventListener('click', confirmService);
 $('serviceCancelBtn').addEventListener('click', () => closeServiceModal());
 serviceModal.addEventListener('click', (e) => { if (e.target === serviceModal) closeServiceModal(); });

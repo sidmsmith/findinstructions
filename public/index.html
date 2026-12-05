@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Find Instructions v2.0.0</title>
+  <title>Find Instructions v2.1.0</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700&family=Karla:wght@400;500;700&family=IBM+Plex+Mono:wght@500&display=swap" rel="stylesheet">
@@ -117,8 +117,13 @@
           <label class="lbl" for="serviceTarget">Attach to</label>
           <select id="serviceTarget" class="field"></select>
         </div>
-        <label class="lbl" for="serviceType">Process Need</label>
-        <select id="serviceType" class="field"></select>
+        <label class="lbl" id="serviceTypeLbl">Process Need</label>
+        <select id="serviceType" hidden aria-hidden="true" tabindex="-1"></select>
+        <div class="picker">
+          <button type="button" id="servicePickerBtn" class="field picker-btn" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="serviceTypeLbl servicePickerBtn">
+            <span class="picker-label"></span><i class="fas fa-chevron-down"></i>
+          </button>
+        </div>
         <p class="hint">Only Process Needs set up in the environment are listed — WM Mobile skips any other name. Steps and instructions are copied from its setup; you can change them afterwards.</p>
         <div id="servicePreview" class="preview"></div>
       </div>
