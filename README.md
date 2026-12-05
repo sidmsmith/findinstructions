@@ -157,9 +157,9 @@ re-run, so the page always shows MAWM's real state.
 There's one view (v2.2 dropped the Simple / Detailed switch and the older
 Simple View checkbox): edit tools only show on hover, so the page reads
 cleanly without a separate read-only mode. Each Pick/Pack instruction shows
-only its text and, when set, its Process.
+only its text.
 
-v2.3: header/line sections with nothing on them are hidden; the summary is a
+v2.3: empty line sections are hidden and an empty header is one compact "Header — no instructions" line; the summary is a
 row of count chips (the "Order …" title only for order searches, no
 "matched as" badge); each line shows a small item thumbnail from the item
 master `ImageUrl` (one `item-master/item/search` per search, `ItemId IN

@@ -285,10 +285,16 @@ function targetHtml(o, t, rows, svcs) {
   const pick = mine.filter((r) => r.InstructionType === 'Pick');
   const pack = mine.filter((r) => r.InstructionType === 'Pack');
   const orderLine = (mine.find((r) => r.OrderLineId) || mySvcs.find((s) => s.OrderLineId) || {}).OrderLineId;
-  const name = isHeader ? 'oLPN header' : `Line ${esc(t.olpnDetailId)}`;
-  const sub = isHeader ? 'applies to the whole oLPN'
+  const name = isHeader ? 'Header' : `Line ${esc(t.olpnDetailId)}`;
+  const sub = isHeader ? ''
     : [t.itemId ? `Item <b class="mono">${esc(t.itemId)}</b>` : '', t.quantity != null ? `Qty ${esc(t.quantity)}` : '', orderLine ? `Order line ${esc(orderLine)}` : ''].filter(Boolean).join(' · ');
-  if (!pick.length && !pack.length && !mySvcs.length) return ''; // nothing on it: not shown
+  if (!pick.length && !pack.length && !mySvcs.length) {
+    // Empty header: one compact line. Empty lines aren't shown.
+    return isHeader ? `
+    <section class="target is-empty" data-target="${esc(t.key)}" data-requestor="${esc(t.requestorId || '')}">
+      <div class="target-head"><span class="target-name">${name}</span><span class="target-sub">no instructions</span></div>
+    </section>` : '';
+  }
   const img = !isHeader && t.itemId && lastResult.itemImages && lastResult.itemImages[t.itemId];
   const thumb = img ? `<span class="thumb" data-img="${esc(img)}" data-item="${esc(t.itemId)}"><img src="${esc(img)}" alt="" loading="lazy" onerror="this.parentNode.remove()"></span>` : '';
   return `
@@ -315,13 +321,10 @@ function instructionItemHtml(r) {
   const pk = String(r.PK);
   const grp = insGroups.get(pk) || [];
   const i = grp.indexOf(pk);
-  const meta = [
-    r.Process ? `<span>Process <b>${esc(r.Process)}</b></span>` : ''
-  ].filter(Boolean).join('');
   return `
     <li class="item" data-pk="${esc(pk)}">
       <span class="num">${esc(r.Sequence ?? '–')}</span>
-      <div class="item-body"><div class="item-text">${esc(r.InstructionText || '—')}</div>${meta ? `<div class="item-meta">${meta}</div>` : ''}</div>
+      <div class="item-body"><div class="item-text">${esc(r.InstructionText || '—')}</div></div>
       <div class="tools">
         ${grp.length > 1 ? `<button type="button" class="icon-btn" data-act="ins-up" title="Move up"${i <= 0 ? ' disabled' : ''}><i class="fas fa-arrow-up"></i></button>
         <button type="button" class="icon-btn" data-act="ins-down" title="Move down"${i === grp.length - 1 ? ' disabled' : ''}><i class="fas fa-arrow-down"></i></button>` : ''}

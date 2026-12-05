@@ -247,8 +247,10 @@ blockquote { background: var(--pale); border-left: 4px solid var(--danger); padd
 .olpn-label { margin-bottom: 2px; }
 .olpn-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .olpn-row .olpn-id { line-height: 1.2; }
-.thumb { width: 34px; height: 34px; border-radius: 8px; border: 1px solid var(--line); background: #fff; overflow: hidden; flex: none; cursor: zoom-in; display: inline-grid; place-items: center; }
+.thumb { width: 34px; height: 34px; flex: none; cursor: zoom-in; display: inline-grid; place-items: center; margin: -6px 0; }
 .thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .img-peek { position: fixed; z-index: 2300; background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 14px 34px rgba(8,51,50,.28); padding: 8px; pointer-events: none; animation: peekIn .12s ease-out; }
 .img-peek img { display: block; max-width: 280px; max-height: 280px; min-width: 120px; object-fit: contain; border-radius: 8px; }
 .img-peek-cap { font-size: 12px; color: var(--muted); padding: 6px 2px 0; }
+.target.is-empty { padding-top: 10px; padding-bottom: 10px; }
+.target.is-empty .target-head { margin-bottom: 0; }
