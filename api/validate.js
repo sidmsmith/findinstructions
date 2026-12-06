@@ -41,7 +41,7 @@ const VAS_EXECUTION_URL = (() => {
   const v = (process.env.VAS_EXECUTION_URL || 'https://vasexecution.vercel.app').trim();
   return /^off$/i.test(v) || !/^https?:\/\//i.test(v) ? null : v.replace(/\/+$/, '');
 })();
-const APP_VERSION = '2.3.1';
+const APP_VERSION = '2.4.0';
 
 async function forwardUsageEvent(payload) {
   if (!USAGE_INGEST_URL) {
@@ -1461,6 +1461,71 @@ async function getVasServiceCatalog(orgUpper, token) {
   return { services };
 }
 
+// Creates a new VAS Process Need type (the providedService master WM Mobile
+// needs, or it silently skips the service) with its steps and instructions,
+// in one nested providedService/save. MAWM upserts on ProvidedServiceId — a
+// save with an existing id overwrites that type — so any existing id (any
+// service type, case-insensitive) is rejected first. IDs: the step id is the
+// step name, the instruction id is its text (each cut to 50, made unique).
+const PROVIDED_SERVICE_SAVE_PATH = '/aux-svcs/api/aux-svcs/providedService/save';
+async function createProcessNeed(orgUpper, body, token) {
+  const clean = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+  const id = clean(body.providedServiceId);
+  const description = clean(body.description) || id;
+  const stepsIn = Array.isArray(body.steps) ? body.steps : [];
+  if (!id) return { success: false, error: 'Give the Process Need a name.' };
+  if (id.length > 50) return { success: false, error: 'The Process Need name can be at most 50 characters.' };
+  if (/['"]/.test(id)) return { success: false, error: 'The Process Need name cannot contain quotes.' };
+  if (description.length > 255) return { success: false, error: 'The description can be at most 255 characters.' };
+  if (!stepsIn.length) return { success: false, error: 'Add at least one step.' };
+  if (stepsIn.length > 20) return { success: false, error: 'At most 20 steps.' };
+
+  const unique = (base, used) => {
+    let v = base.slice(0, 50);
+    for (let n = 2; used.has(v.toLowerCase()); n++) v = `${base.slice(0, 50 - String(n).length - 1)} ${n}`;
+    used.add(v.toLowerCase());
+    return v;
+  };
+  const profileId = `${orgUpper}-DM1`;
+  const usedSteps = new Set();
+  const steps = [];
+  for (const [i, st] of stepsIn.entries()) {
+    const name = clean(st && st.description);
+    if (!name) return { success: false, error: `Step ${i + 1} needs a name.` };
+    if (name.length > 50) return { success: false, error: `Step ${i + 1}'s name can be at most 50 characters.` };
+    const texts = (Array.isArray(st.instructions) ? st.instructions : []).map(clean).filter(Boolean);
+    if (texts.length > 30) return { success: false, error: `Step ${i + 1} has more than 30 instructions.` };
+    const tooLong = texts.find((t) => t.length > 500);
+    if (tooLong) return { success: false, error: `An instruction in step ${i + 1} is longer than 500 characters.` };
+    const usedIns = new Set();
+    steps.push({
+      ProfileId: profileId,
+      ProvidedServiceStepId: unique(name, usedSteps),
+      Description: name,
+      StepSequence: i + 1,
+      StepInstruction: texts.map((t, k) => ({ ProfileId: profileId, StepInstructionId: unique(t, usedIns), InstructionText: t, Sequence: k + 1 }))
+    });
+  }
+
+  const all = await mawmPost(PROVIDED_SERVICE_SEARCH_PATH, token, orgUpper, { Query: 'ProvidedServiceId != null', Size: 1000, Template: { ProvidedServiceId: null } });
+  if (!all.httpOk || all.parseError || all.success === false) {
+    return { success: false, error: `Could not check existing Process Needs ${describeMawmFailure(all)}` };
+  }
+  const clash = dataRows(all).find((p) => p && String(p.ProvidedServiceId).toLowerCase() === id.toLowerCase());
+  if (clash) return { success: false, error: `A Process Need named "${clash.ProvidedServiceId}" already exists — choose it from the list or use another name.` };
+
+  const saved = await mawmPost(PROVIDED_SERVICE_SAVE_PATH, token, orgUpper, {
+    ProfileId: profileId, ProvidedServiceId: id, Description: description, ServiceTypeId: 'VAS', ProvidedServiceStep: steps
+  });
+  if (!saved.httpOk || saved.parseError || saved.success === false) {
+    return { success: false, error: `MAWM didn't create the Process Need ${describeMawmFailure(saved)}` };
+  }
+  const cat = await getVasServiceCatalog(orgUpper, token);
+  const created = cat.services && cat.services.find((s) => s.id === id);
+  if (!created) return { success: false, error: `MAWM accepted "${id}" but it isn't listed yet — reopen the list in a moment.` };
+  return { success: true, providedServiceId: id, service: created, services: cat.services, profileId };
+}
+
 // Re-reads a service and checks org/facility; optionally that it is Created.
 async function loadVasService(orgUpper, servicePk, token, { requireCreated } = {}) {
   const facilityId = `${orgUpper}-DM1`;
@@ -1974,6 +2039,21 @@ async function handler(req, res) {
     } catch (e) {
       console.error('[vas_service_catalog] error:', e);
       return res.json({ success: false, error: e.message || 'Lookup failed', tokenInvalid: !!e.tokenInvalid });
+    }
+  }
+
+  if (action === 'vas_create_process_need') {
+    const org = req.body.org;
+    if (!org || !String(org).trim()) return res.status(400).json({ success: false, error: 'ORG required' });
+    const orgUpper = String(org).toUpperCase();
+    try {
+      const result = await createProcessNeed(orgUpper, req.body, token);
+      await forwardUsageEvent({ event_name: result.success ? action : `${action}_failed`, org: orgUpper, ...(result.success ? {} : { error: result.error }) });
+      return res.json(result);
+    } catch (e) {
+      console.error(`[${action}] error:`, e);
+      await forwardUsageEvent({ event_name: `${action}_failed`, org: orgUpper, error: e.message });
+      return res.json({ success: false, error: e.message || 'Create failed', tokenInvalid: !!e.tokenInvalid });
     }
   }
 

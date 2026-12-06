@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Find Instructions v2.3.1</title>
+  <title>Find Instructions v2.4.0</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700&family=Karla:wght@400;500;700&family=IBM+Plex+Mono:wght@500&display=swap" rel="stylesheet">
@@ -120,12 +120,29 @@
             <span class="picker-label"></span><i class="fas fa-chevron-down"></i>
           </button>
         </div>
-        <p class="hint">Only Process Needs set up in the environment are listed — WM Mobile skips any other name. Steps and instructions are copied from its setup; you can change them afterwards.</p>
         <div id="servicePreview" class="preview"></div>
+      </div>
+      <div id="serviceCreate" style="display:none;">
+        <p class="hint mt0">Creates the Process Need in <b id="serviceCreateOrg"></b> so WM Mobile can run it, and adds it to the list for every oLPN.</p>
+        <div class="row2 even">
+          <div>
+            <label class="lbl" for="newNeedId">Name</label>
+            <input id="newNeedId" class="field" maxlength="50" placeholder="e.g. Holiday Gift Wrap" />
+          </div>
+          <div>
+            <label class="lbl" for="newNeedDesc">Description <span class="muted">(optional)</span></label>
+            <input id="newNeedDesc" class="field" maxlength="255" placeholder="Defaults to the name" />
+          </div>
+        </div>
+        <div class="lbl">Steps</div>
+        <ol id="newNeedSteps" class="new-steps"></ol>
+        <button type="button" id="newNeedAddStep" class="add-link"><i class="fas fa-plus"></i> Add step</button>
       </div>
       <div id="serviceModalError" class="banner error" style="display:none;"></div>
       <div class="modal-actions">
         <button id="serviceCancelBtn" type="button" class="btn ghost">Cancel</button>
+        <button id="serviceBackBtn" type="button" class="btn ghost" style="display:none;"><i class="fas fa-arrow-left"></i> Back to list</button>
+        <button id="serviceCreateBtn" type="button" class="btn primary" style="display:none;"><i class="fas fa-plus"></i> Create Process Need</button>
         <button id="serviceConfirmBtn" type="button" class="btn primary" disabled><i class="fas fa-plus"></i> Add</button>
       </div>
     </div>

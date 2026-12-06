@@ -859,6 +859,7 @@ async function openServiceModal({ olpnId, replace }) {
   $('serviceLoading').style.display = 'block';
   $('serviceForm').style.display = 'none';
   $('servicePreview').style.display = 'none';
+  showServiceView('pick');
   serviceModal.style.display = 'flex';
 
   const o = (lastResult.activeOlpns || []).find((x) => x.olpnId === olpnId) || { targets: [] };
@@ -912,7 +913,7 @@ function syncPickerLabel() {
   label.classList.toggle('placeholder', !def);
 }
 function openPicker() {
-  if (pickerList || !pickerItems.length) return;
+  if (pickerList) return;
   const cur = $('serviceType').value;
   pickerList = document.createElement('ul');
   pickerList.className = 'picker-list';
@@ -922,7 +923,8 @@ function openPicker() {
       <span>${esc(s.id)}</span>
       ${s.description && s.description !== s.id ? `<span class="opt-desc">${esc(s.description)}</span>` : ''}
       <span class="opt-steps">${stepsLabel(s.steps.length)}</span>
-    </li>`).join('');
+    </li>`).join('') +
+    `<li role="option" class="opt-create" data-i="${pickerItems.length}"><span><i class="fas fa-plus"></i> Create new Process Need…</span></li>`;
   document.body.appendChild(pickerList);
   const r = pickerBtn.getBoundingClientRect();
   const below = window.innerHeight - r.bottom - 12;
@@ -961,9 +963,10 @@ function setPickerActive(i, scroll, peek = true) {
   const li = pickerList.querySelector(`li[data-i="${i}"]`);
   if (!li) return;
   if (scroll) li.scrollIntoView({ block: 'nearest' });
-  if (peek) peekTimer = setTimeout(() => showPeek(pickerItems[i], li), PEEK_DELAY_MS);
+  if (peek && pickerItems[i]) peekTimer = setTimeout(() => showPeek(pickerItems[i], li), PEEK_DELAY_MS);
 }
 function choosePickerItem(i) {
+  if (i === pickerItems.length) { closePicker(); return showCreateNeed(); }
   const s = pickerItems[i];
   if (!s) return;
   $('serviceType').value = s.id;
@@ -1002,7 +1005,7 @@ pickerBtn.addEventListener('keydown', (e) => {
   if (['ArrowDown', 'ArrowUp'].includes(e.key)) {
     e.preventDefault();
     if (!pickerList) { openPicker(); if (pickerActive < 0) setPickerActive(0, true); return; }
-    const n = pickerItems.length;
+    const n = pickerItems.length + 1; // + Create new
     setPickerActive(pickerActive < 0 ? 0 : (pickerActive + (e.key === 'ArrowDown' ? 1 : -1) + n) % n, true);
   } else if ((e.key === 'Enter' || e.key === ' ') && pickerList) {
     e.preventDefault();
@@ -1030,6 +1033,93 @@ function syncServicePreview() {
 }
 
 function showServiceError(msg) { const el = $('serviceModalError'); el.textContent = msg; el.style.display = 'block'; }
+// ---- Create a new Process Need (master) from the modal, then select it.
+function showServiceView(view) {
+  const create = view === 'create';
+  $('serviceForm').style.display = create ? 'none' : (vasCatalog ? 'block' : 'none');
+  $('serviceCreate').style.display = create ? 'block' : 'none';
+  $('servicePreview').style.display = create ? 'none' : $('servicePreview').style.display;
+  $('serviceConfirmBtn').style.display = create ? 'none' : '';
+  $('serviceBackBtn').style.display = create ? '' : 'none';
+  $('serviceCreateBtn').style.display = create ? '' : 'none';
+  $('serviceModalError').style.display = 'none';
+  if (serviceState) {
+    $('serviceModalTitle').innerHTML = create ? '<i class="fas fa-wand-magic-sparkles"></i> New Process Need'
+      : serviceState.replace ? `<i class="fas fa-right-left"></i> Replace ${esc(serviceState.replace.ProvidedServiceId)}` : '<i class="fas fa-screwdriver-wrench"></i> Add Process Need';
+  }
+}
+function newStepHtml() {
+  return `<li class="new-step">
+    <input class="field step-name" maxlength="50" placeholder="Step name, e.g. Wrap the item" />
+    <textarea class="field step-ins" placeholder="Instructions — one per line (optional)"></textarea>
+    <button type="button" class="x-btn" title="Remove step"><i class="fas fa-xmark"></i></button>
+  </li>`;
+}
+function syncNewSteps() {
+  const items = $('newNeedSteps').querySelectorAll('.new-step');
+  items.forEach((li) => { li.querySelector('.x-btn').style.display = items.length > 1 ? '' : 'none'; });
+}
+function showCreateNeed() {
+  $('serviceCreateOrg').textContent = currentOrg;
+  $('newNeedId').value = '';
+  $('newNeedDesc').value = '';
+  $('newNeedSteps').innerHTML = newStepHtml();
+  syncNewSteps();
+  $('serviceCreateBtn').disabled = false;
+  $('serviceCreateBtn').innerHTML = '<i class="fas fa-plus"></i> Create Process Need';
+  showServiceView('create');
+  $('newNeedId').focus();
+}
+$('newNeedAddStep').addEventListener('click', () => {
+  $('newNeedSteps').insertAdjacentHTML('beforeend', newStepHtml());
+  syncNewSteps();
+  const all = $('newNeedSteps').querySelectorAll('.step-name');
+  all[all.length - 1].focus();
+});
+$('newNeedSteps').addEventListener('click', (e) => {
+  const x = e.target.closest('.x-btn');
+  if (!x) return;
+  x.closest('.new-step').remove();
+  syncNewSteps();
+});
+$('serviceBackBtn').addEventListener('click', () => { if (!serviceState || !serviceState.busy) { showServiceView('pick'); pickerBtn.focus(); } });
+$('serviceCreateBtn').addEventListener('click', async () => {
+  if (!serviceState || serviceState.busy) return;
+  const providedServiceId = $('newNeedId').value.trim();
+  const steps = [...$('newNeedSteps').querySelectorAll('.new-step')].map((li) => ({
+    description: li.querySelector('.step-name').value.trim(),
+    instructions: li.querySelector('.step-ins').value.split(/\r?\n/).map((t) => t.trim()).filter(Boolean)
+  }));
+  if (!providedServiceId) { showServiceError('Give the Process Need a name.'); return $('newNeedId').focus(); }
+  const blank = steps.findIndex((st) => !st.description);
+  if (blank >= 0) { showServiceError(`Step ${blank + 1} needs a name.`); return $('newNeedSteps').querySelectorAll('.step-name')[blank].focus(); }
+  if (vasCatalog && vasCatalog.some((s) => s.id.toLowerCase() === providedServiceId.toLowerCase())) {
+    return showServiceError(`"${providedServiceId}" already exists — choose it from the list.`);
+  }
+  $('serviceModalError').style.display = 'none';
+  serviceState.busy = true;
+  const btn = $('serviceCreateBtn');
+  btn.disabled = $('serviceBackBtn').disabled = $('serviceCancelBtn').disabled = true;
+  btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Creating…';
+  const res = await apiCall('vas_create_process_need', { org: currentOrg, providedServiceId, description: $('newNeedDesc').value.trim(), steps })
+    .catch((e) => ({ success: false, error: e.message }));
+  if (!serviceState) return;
+  serviceState.busy = false;
+  btn.disabled = $('serviceBackBtn').disabled = $('serviceCancelBtn').disabled = false;
+  btn.innerHTML = '<i class="fas fa-plus"></i> Create Process Need';
+  if (!res.success) {
+    if (res.tokenInvalid) { closeServiceModal(true); return handleTokenInvalid(); }
+    return showServiceError(res.error || 'Create failed');
+  }
+  vasCatalog = res.services;
+  showServiceView('pick');
+  syncServiceOptions();
+  $('serviceType').value = res.providedServiceId;
+  $('serviceType').dispatchEvent(new Event('change'));
+  toast(`Created Process Need ${res.providedServiceId} in ${currentOrg}. Click ${serviceState.replace ? 'Replace' : 'Add'} to put it on this oLPN.`);
+  $('serviceConfirmBtn').focus();
+});
+
 function closeServiceModal(force) {
   if (!force && serviceState && serviceState.busy) return;
   closePicker();
