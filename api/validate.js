@@ -41,7 +41,7 @@ const VAS_EXECUTION_URL = (() => {
   const v = (process.env.VAS_EXECUTION_URL || 'https://vasexecution.vercel.app').trim();
   return /^off$/i.test(v) || !/^https?:\/\//i.test(v) ? null : v.replace(/\/+$/, '');
 })();
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.4.1';
 
 async function forwardUsageEvent(payload) {
   if (!USAGE_INGEST_URL) {
@@ -63,6 +63,7 @@ async function forwardUsageEvent(payload) {
 
 const TASK_SEARCH_PATH = '/task/api/task/task/search';
 const OLPN_SEARCH_PATH = '/pickpack/api/pickpack/olpn/search';
+const OLPN_SAVE_PATH = '/pickpack/api/pickpack/olpn/save';
 const ASSIGNED_INSTRUCTION_SEARCH_PATH = '/pickpack/api/fw-aux-svcs/assignedInstruction/search';
 // VAS: assigned services (with steps and step instructions) hang off the
 // SAME requestor IDs as assigned instructions. Endpoint and
@@ -1632,10 +1633,59 @@ async function vasAddService({ org, olpnId, requestorId, providedServiceId, sequ
   const after = await servicesOnRequestor(orgUpper, target.requestorId, token);
   const created = (after.services || []).find((s) => s.ProvidedServiceId === providedServiceId);
   if (!created) return { success: false, stale: true, error: `MAWM accepted ${providedServiceId}, but it isn't on ${target.label} — refresh and check.` };
-  return { success: true, servicePk: String(created.PK), providedServiceId, target: target.label };
+  const warning = await syncOlpnServiceStatus(orgUpper, olpnId, token);
+  return { success: true, servicePk: String(created.PK), providedServiceId, target: target.label, ...(warning ? { warning } : {}) };
 }
 
-async function vasDeleteService({ org, servicePk }, token) {
+// The oLPN's own "Additional Service Status" (AdditionalServicesStatusId) is
+// what tells a user on the oLPNs screen that it has services. WM sets it when
+// VAS comes from the order and moves it as VAS is executed (1000 -> 3000 ->
+// 5000), but assignedService save / DELETE don't touch it - so after every
+// Process Need change it is set from the services now on the oLPN.
+// Observed on SS-DEMO oLPN 0000099999100187602, 2026-12-07.
+function additionalServicesStatus(services) {
+  const st = services.map((s) => String(s.StatusId)).filter((x) => x !== '8000');
+  if (st.length === 0) return '0000';                       // Not Requested
+  if (st.every((x) => x === '5000')) return '5000';         // Completed
+  if (st.every((x) => x === VAS_EDITABLE_STATUS)) return '1000'; // Created
+  return '3000';                                            // In Progress
+}
+
+// Returns a warning text, or null. Never fails the Process Need change itself.
+async function syncOlpnServiceStatus(orgUpper, olpnId, token) {
+  const warn = (why) => `The Process Need was changed, but oLPN ${olpnId || '?'}'s Additional Service Status was not updated: ${why}`;
+  try {
+    if (!olpnId) return warn('its oLPN ID is unknown.');
+    const read = async () => {
+      const resp = await mawmPost(OLPN_SEARCH_PATH, token, orgUpper, {
+        Query: `OlpnId ='${escapeQuoted(olpnId)}'`,
+        Template: { OlpnId: null, Status: null, AdditionalServicesStatusId: null, OlpnAndDetailsServiceRequestorIds: null },
+        Size: 50
+      });
+      if (!resp.httpOk || resp.parseError || resp.success === false) throw new Error(describeMawmFailure(resp));
+      const rows = dataRows(resp).filter((r) => String(r.Status) !== OLPN_CANCELLED_STATUS);
+      if (rows.length !== 1) throw new Error(`${rows.length} active oLPNs found.`);
+      return rows[0];
+    };
+    const row = await read();
+    const ids = String(row.OlpnAndDetailsServiceRequestorIds || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (ids.length === 0) return warn('it has no requestor IDs.');
+    const svcs = await servicesOnRequestor(orgUpper, ids.join(','), token);
+    if (svcs.error) return warn(svcs.error);
+    const want = additionalServicesStatus(svcs.services);
+    if (String(row.AdditionalServicesStatusId) === want) return null;
+    const saved = await mawmPost(OLPN_SAVE_PATH, token, orgUpper, {
+      OrgId: orgUpper, FacilityId: `${orgUpper}-DM1`, OlpnId: row.OlpnId, AdditionalServicesStatusId: want
+    });
+    if (!saved.httpOk || saved.parseError || saved.success === false) return warn(describeMawmFailure(saved));
+    const now = String((await read()).AdditionalServicesStatusId);
+    return now === want ? null : warn(`it is ${now}, expected ${want}.`);
+  } catch (e) {
+    return warn(e.message);
+  }
+}
+
+async function vasDeleteService({ org, olpnId, servicePk }, token) {
   const orgUpper = org.toUpperCase();
   const ctx = await loadVasService(orgUpper, servicePk, token);
   if (ctx.error) return { success: false, error: ctx.error };
@@ -1645,7 +1695,8 @@ async function vasDeleteService({ org, servicePk }, token) {
   }
   const check = await getAssignedServiceByPk(orgUpper, servicePk, token);
   if (!check.error) return { success: false, stale: true, error: 'MAWM accepted the delete, but the Process Need is still there — refresh and check.' };
-  return { success: true, providedServiceId: ctx.svc.ProvidedServiceId, status: ASSIGNED_SERVICE_STATUS[String(ctx.svc.StatusId)] || String(ctx.svc.StatusId) };
+  const warning = await syncOlpnServiceStatus(orgUpper, olpnId || ctx.svc.ServiceRequestorHeaderId, token);
+  return { success: true, ...(warning ? { warning } : {}), providedServiceId: ctx.svc.ProvidedServiceId, status: ASSIGNED_SERVICE_STATUS[String(ctx.svc.StatusId)] || String(ctx.svc.StatusId) };
 }
 
 // Replace = add the new Process Need on the same target at the same
@@ -1657,11 +1708,12 @@ async function vasReplaceService({ org, olpnId, servicePk, providedServiceId }, 
   if (ctx.svc.ProvidedServiceId === providedServiceId) return { success: false, error: `It is already ${providedServiceId}.` };
   const added = await vasAddService({ org, olpnId, requestorId: String(ctx.svc.ServiceRequestorId), providedServiceId, sequence: ctx.svc.Sequence }, token);
   if (!added.success) return added;
-  const del = await vasDeleteService({ org, servicePk }, token);
+  const del = await vasDeleteService({ org, olpnId, servicePk }, token);
   if (!del.success) {
     return { success: true, warning: `${providedServiceId} was added, but removing ${ctx.svc.ProvidedServiceId} failed: ${del.error}`, servicePk: added.servicePk };
   }
-  return { success: true, servicePk: added.servicePk, previous: ctx.svc.ProvidedServiceId, providedServiceId };
+  // the delete's status sync ran last, on the final set of services
+  return { success: true, servicePk: added.servicePk, previous: ctx.svc.ProvidedServiceId, providedServiceId, ...(del.warning ? { warning: del.warning } : {}) };
 }
 
 function sortedSteps(svc) {

@@ -744,7 +744,7 @@ olpnList.addEventListener('click', async (e) => {
       lead: `Remove <b>${esc(svc.ProvidedServiceId)}</b> (${esc(svc.Status)}) and all of its steps and instructions from this ${svc.IsHeader ? 'oLPN header' : 'line'}?`,
       text: (svc.Steps || []).map((s) => s.StepDescription).join(' → '),
       note: started ? 'It has been started in WM. Deleting it and adding it again resets it for another run. This cannot be undone.' : 'This cannot be undone.',
-      run: () => apiCall('vas_delete_service', { org: currentOrg, servicePk }),
+      run: () => apiCall('vas_delete_service', { org: currentOrg, olpnId: olpnOf(btn), servicePk }),
       done: (res) => `Deleted Process Need ${res.providedServiceId}.`
     });
   }

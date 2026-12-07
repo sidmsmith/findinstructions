@@ -183,6 +183,14 @@ orders. All calls go to `/pickpack/api/fw-aux-svcs/assignedService`.
 | **+ Add step** | `vas_add_step` | A master step of that Process Need not on it yet (with its instructions), or **Custom step…** (description ≤ 50, optional first instruction); position 1…n+1. Service must be Created. |
 | ✎ / ▲▼ / 🗑 (step) | `vas_update_step`, `vas_resequence_steps`, `vas_delete_step` | Partial saves `{PK, StepDescription}`, `{PK, Sequence}`, `{ApplyAction: "DELETE", PK}`. The only step can't be deleted; steps are renumbered after a delete. |
 
+**Additional Service Status (v2.4.1):** adding, replacing or deleting a Process
+Need also sets the oLPN's own status (`olpn/save`, `AdditionalServicesStatusId`)
+from the services now on it: none = Not Requested (0000), all Created = Created
+(1000), all Complete = Completed (5000), otherwise In Progress (3000). MAWM
+doesn't do this for services saved through the API; without it the oLPNs screen
+says "Not Requested". Outbound VAS then moves it on by itself. If the update
+fails, the Process Need change stands and the app shows a warning.
+
 Proven in WM Mobile (Outbound VAS, SS-DEMO 2026-12-05): services and steps
 added this way execute, and WM shows the oLPN's own step and instruction text.
 To put a demo oLPN back, use
